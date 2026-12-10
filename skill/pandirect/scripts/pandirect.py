@@ -24,6 +24,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from http import client as http_client
+import ssl
+import threading
 import json
 import os
 import re
@@ -34,9 +37,11 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urljoin, urlsplit
+from urllib.request import Request, urlopen, getproxies, proxy_bypass
+from urllib.error import HTTPError, URLError
 
-VERSION = "0.1.0"
+VERSION = "1.0.0"
 
 UA_BROWSER = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
@@ -50,7 +55,8 @@ SIGN_SALT = b"ebrcUYiuxaZv2XGu7KIYKxUrqfnOfpDF"
 
 CHUNK = 1024 * 1024  # 1 MB ranges: larger ranges get cut mid-flight on free tiers
 
-CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".pandirect")
+CONFIG_DIR = os.environ.get("PANDIRECT_CONFIG_DIR", os.path.join(os.path.expanduser("~"), ".pandirect"))
+CURL = os.environ.get("PANDIRECT_CURL", "curl")
 CRED_FILE = os.path.join(CONFIG_DIR, "credentials.json")
 PENDING_FILE = os.path.join(CONFIG_DIR, "pending_login.json")
 LOGIN_JAR = os.path.join(CONFIG_DIR, "login.jar")
@@ -73,7 +79,7 @@ def die(msg: str) -> "NoReturn":  # type: ignore[name-defined]
 
 
 def need_curl() -> None:
-    if shutil.which("curl") is None:
+    if shutil.which(CURL) is None:
         die("curl not found on PATH (https://curl.se)")
 
 
@@ -86,7 +92,7 @@ class Session:
         self.jar = jar
 
     def req(self, args, timeout: int = 30, headers=None, capture=None) -> bytes:
-        cmd = ["curl", "-s", "-L", "--max-time", str(timeout),
+        cmd = [CURL, "-s", "-L", "--max-time", str(timeout),
                "-A", UA_BROWSER, "-b", self.jar, "-c", self.jar]
         for h in headers or []:
             cmd += ["-H", h]
@@ -97,17 +103,23 @@ class Session:
 
 
 def http(url: str, headers=None, post=None, capture=None, timeout: int = 30) -> bytes:
-    """Single request without a cookie jar (auth via explicit Cookie header)."""
-    cmd = ["curl", "-s", "-L", "--max-time", str(timeout)]
-    for h in headers or []:
-        cmd += ["-H", h]
-    if capture:
-        cmd += ["-D", capture]
+    """Stateless API request using Python's TLS stack and configured proxies."""
+    hs = dict(h.split(":", 1) for h in (headers or []))
+    hs = {k: v.strip() for k, v in hs.items()}
     if post is not None:
-        cmd += ["-X", "POST", "-H", "Content-Type: application/x-www-form-urlencoded",
-                "--data", post]
-    cmd.append(url)
-    return subprocess.run(cmd, capture_output=True).stdout
+        hs["Content-Type"] = "application/x-www-form-urlencoded"
+    req = Request(url, data=post.encode() if post is not None else None, headers=hs)
+    try:
+        response = urlopen(req, timeout=timeout)
+    except HTTPError as e:
+        response = e  # Preserve JSON error bodies, as the curl API helper did.
+    except (URLError, OSError):
+        die("API connection failed (check network, proxy and TLS configuration)")
+    with response:
+        if capture:
+            with open(capture, "w", encoding="utf-8") as f:
+                f.write(str(response.headers))
+        return response.read()
 
 
 def strip_jsonp(text: str) -> str:
@@ -131,6 +143,8 @@ def cookie_from_jar(jar: str, name: str):
     try:
         with open(jar, encoding="utf-8", errors="replace") as f:
             for line in f:
+                if line.startswith("#HttpOnly_"):
+                    line = line[len("#HttpOnly_"):]
                 if line.startswith("#") or not line.strip():
                     continue
                 parts = line.rstrip("\n").split("\t")
@@ -484,88 +498,416 @@ def url_size(url: str):
     return int(m.group(1)) if m else None
 
 
-def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int = 8):
-    tmpd = tempfile.mkdtemp(prefix="bpdl_dl_")
-    n = (total + CHUNK - 1) // CHUNK
-    print(f"downloading {total:,} bytes — {n} chunks x {threads} threads -> {out_path}")
+class RangeError(Exception):
+    """A response cannot safely be used as the requested file range."""
 
-    def fetch(i: int):
-        base = i * CHUNK
-        end = min(base + CHUNK, total) - 1
-        want = end - base + 1
-        cp = os.path.join(tmpd, f"c_{i}")
-        for attempt in range(12):
-            cur = os.path.getsize(cp) if os.path.exists(cp) else 0
-            if cur >= want:
-                return i, os.path.getsize(cp) == want
-            part = cp + ".p"
-            url = urls[(i + attempt) % len(urls)]
-            r = subprocess.run(
-                ["curl", "-s", "-L", "--max-time", "180",
-                 "--speed-time", "20", "--speed-limit", "1000",
-                 "-A", UA_NETDISK, "-H", f"Cookie: BDUSS={creds['bduss']}",
-                 "-r", f"{base + cur}-{end}", "-o", part,
-                 "-w", "%{http_code}", url],
+
+class RangeHTTPError(RangeError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"expected HTTP 206, received {status}")
+
+
+def validate_range(status, headers, start, end, total):
+    if status != 206:
+        raise RangeHTTPError(status)
+    value = headers.get("content-range", "")
+    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", value.strip())
+    if not match or tuple(map(int, match.groups())) != (start, end, total):
+        raise RangeError("Content-Range does not match the requested file interval")
+    if headers.get("content-encoding", "identity").lower() != "identity":
+        raise RangeError("encoded response cannot be used as a byte range")
+    length = headers.get("content-length")
+    if length is not None and (not length.isdigit() or int(length) != end - start + 1):
+        raise RangeError("Content-Length does not match the requested interval")
+
+
+def _trusted_redirect(original, target):
+    before, after = urlsplit(original), urlsplit(target)
+    if after.scheme not in ("http", "https") or after.username or after.password:
+        return False
+    if before.scheme == "https" and after.scheme != "https":
+        return False
+    host = after.hostname or ""
+    return host == before.hostname or any(host == d or host.endswith("." + d)
+                                          for d in ("baidu.com", "baidupcs.com"))
+
+
+class HTTPRangeClient:
+    """One worker owns one reusable connection; no shared socket or file offset."""
+
+    def __init__(self, creds, reuse=True, timeout=20):
+        self.cookie = "BDUSS=" + creds["bduss"]
+        self.reuse, self.timeout = reuse, timeout
+        self.conn, self.origin = None, None
+        self.context = ssl.create_default_context()
+        self.connections = 0
+        self.requests = 0
+
+    def close(self):
+        if self.conn is not None:
+            self.conn.close()
+        self.conn, self.origin = None, None
+
+    def fetch(self, url, start, end, total, path, stop):
+        original = url
+        for _ in range(6):
+            parsed = urlsplit(url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise RangeError("unsupported download URL")
+            proxies = getproxies()
+            if (proxies.get(parsed.scheme) or proxies.get("all")) and not proxy_bypass(parsed.hostname):
+                raise RuntimeError("HTTP backend requires a direct connection; use --backend curl for a proxy")
+            origin = (parsed.scheme, parsed.hostname, parsed.port)
+            if self.conn is None or self.origin != origin:
+                self.close()
+                if parsed.scheme == "https":
+                    self.conn = http_client.HTTPSConnection(parsed.hostname, parsed.port,
+                                                           timeout=self.timeout, context=self.context)
+                else:
+                    self.conn = http_client.HTTPConnection(parsed.hostname, parsed.port, timeout=self.timeout)
+                self.origin = origin
+            try:
+                if self.conn.sock is None:
+                    self.connections += 1
+                self.requests += 1
+                target = parsed.path or "/"
+                if parsed.query:
+                    target += "?" + parsed.query
+                self.conn.request("GET", target, headers={
+                    "User-Agent": UA_NETDISK, "Cookie": self.cookie,
+                    "Range": f"bytes={start}-{end}", "Accept-Encoding": "identity",
+                    "Connection": "keep-alive" if self.reuse else "close",
+                })
+                response = self.conn.getresponse()
+                headers = {k.lower(): v for k, v in response.getheaders()}
+                if response.status in (301, 302, 303, 307, 308):
+                    target = urljoin(url, headers.get("location", ""))
+                    self.close()
+                    if target == url or not _trusted_redirect(original, target):
+                        raise RangeError("unsafe or missing download redirect")
+                    url = target
+                    continue
+                validate_range(response.status, headers, start, end, total)
+                remaining = end - start + 1
+                started = time.monotonic()
+                with open(path, "ab") as f:
+                    while remaining:
+                        if stop.is_set():
+                            raise RangeError("download cancelled")
+                        if time.monotonic() - started > 180:
+                            raise TimeoutError("range transfer timed out")
+                        data = response.read1(min(64 * 1024, remaining))
+                        if not data:
+                            raise RangeError("range response ended early")
+                        f.write(data)
+                        remaining -= len(data)
+                # Complete the HTTP message (including chunked trailers) before reuse.
+                if response.read(1):
+                    raise RangeError("range response contains excess data")
+                response.close()
+                if not self.reuse:
+                    self.close()
+                return
+            except BaseException:
+                self.close()
+                raise
+        raise RangeError("too many download redirects")
+
+
+class CurlRangeClient:
+    def __init__(self, creds, **_):
+        self.creds = creds
+        self.connections = 0
+        self.requests = 0
+
+    def close(self):
+        pass
+
+    def fetch(self, url, start, end, total, path, stop):
+        body, header_path = path + ".response", path + ".headers"
+        self.requests += 1
+        self.connections += 1
+        try:
+            result = subprocess.run(
+                [CURL, "-sS", "-L", "--max-redirs", "5", "--connect-timeout", "20",
+                 "--max-time", "180", "--speed-time", "20", "--speed-limit", "1000",
+                 "--max-filesize", str(end - start + 1),
+                 "-A", UA_NETDISK, "-H", f"Cookie: BDUSS={self.creds['bduss']}",
+                 "-H", "Accept-Encoding: identity", "-r", f"{start}-{end}",
+                 "-D", header_path, "-o", body, "-w", "%{http_code}", url],
                 capture_output=True)
-            code = (r.stdout or b"").decode().strip()
-            psz = os.path.getsize(part) if os.path.exists(part) else 0
-            accept = psz > 0 and (code == "206" or (code == "200" and cur == 0))
-            if accept:
-                with open(part, "rb") as p:
-                    data = p.read(want - cur)
-                with open(cp, "ab") as f:
-                    f.write(data)
-                os.remove(part)
-                if os.path.getsize(cp) >= want:
-                    return i, os.path.getsize(cp) == want
-            elif os.path.exists(part):
-                os.remove(part)
-            time.sleep(0.4)
-        return i, (os.path.getsize(cp) == want if os.path.exists(cp) else False)
+            raw = b""
+            if os.path.exists(header_path):
+                with open(header_path, "rb") as f:
+                    raw = f.read()
+            blocks = [b for b in re.split(rb"\r?\n\r?\n", raw) if b.startswith(b"HTTP/")]
+            headers = {}
+            if blocks:
+                for line in blocks[-1].decode("latin1").splitlines()[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        headers[k.lower()] = v.strip()
+            try:
+                status = int(result.stdout.strip())
+            except ValueError:
+                status = 0
+            validate_range(status, headers, start, end, total)
+            size = os.path.getsize(body) if os.path.exists(body) else 0
+            if not 0 < size <= end - start + 1 or result.returncode not in (0, 18, 28):
+                raise RangeError(f"curl transfer failed (exit {result.returncode})")
+            with open(body, "rb") as src, open(path, "ab") as dst:
+                shutil.copyfileobj(src, dst)
+            if size != end - start + 1:
+                raise RangeError("range response ended early")
+        finally:
+            for name in (body, header_path):
+                if os.path.exists(name):
+                    os.remove(name)
 
-    t0 = time.time()
-    done, failed = 0, []
-    try:
-        with ThreadPoolExecutor(max_workers=threads) as ex:
-            futs = [ex.submit(fetch, i) for i in range(n)]
-            for fut in as_completed(futs):
-                i, ok = fut.result()
-                done += 1
-                if not ok:
-                    failed.append(i)
-                if done % 10 == 0 or done == n:
-                    spd = done * CHUNK / 1024 / 1024 / max(time.time() - t0, 1e-6)
-                    eta = (n - done) * CHUNK / 1024 / 1024 / max(spd, 0.01)
-                    print(f"  [{done}/{n}] {spd:.2f} MB/s  ETA {eta:.0f}s"
-                          f"{'  FAILED:' + str(failed) if failed else ''}")
-        if failed:
-            die(f"chunks failed after retries: {failed[:10]}{' ...' if len(failed) > 10 else ''}")
-        with open(out_path, "wb") as f:
+
+def _file_hash(path, algorithm="sha256"):
+    h = hashlib.new(algorithm)
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _write_json_atomic(path, data):
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, sort_keys=True)
+    os.replace(path + ".tmp", path)
+
+
+class DownloadLock:
+    """An OS lock is released after crashes; the lock file contains no credentials."""
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        self.file = open(self.path, "a+b")
+        try:
+            if os.fstat(self.file.fileno()).st_size == 0:
+                self.file.write(b"0")
+                self.file.flush()
+            self.file.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.file.close()
+            raise RuntimeError("another download is using this output path") from None
+        return self
+
+    def __exit__(self, *_):
+        if os.name == "nt":
+            import msvcrt
+            self.file.seek(0)
+            msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(self.file, fcntl.LOCK_UN)
+        self.file.close()
+
+
+def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int = 8,
+                      *, backend="http", chunk_size=CHUNK, source_id=None,
+                      expected_md5=None, reuse_connections=True, max_attempts=12,
+                      refresh_urls=None):
+    if total < 0 or chunk_size <= 0 or not 1 <= threads <= 32 or not urls or max_attempts < 1:
+        raise ValueError("invalid file size, chunk size, thread count or URL list")
+    if backend not in ("http", "curl"):
+        raise ValueError("unknown download backend")
+    if backend == "curl":
+        need_curl()
+    out_path = os.path.abspath(out_path)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    cache = out_path + ".pandirect"
+    # Hash the identity so neither signed URLs nor account/path metadata is persisted.
+    identity = hashlib.sha256((source_id or json.dumps(urls)).encode()).hexdigest()
+    spec = {"version": 1, "identity": identity, "total": total, "chunk_size": chunk_size}
+    manifest_path = os.path.join(cache, "progress.json")
+    n = (total + chunk_size - 1) // chunk_size
+    started = time.monotonic()
+    stats = {"backend": backend, "threads": threads, "chunk_size": chunk_size,
+             "bytes_downloaded": 0, "bytes_received": 0, "bytes_resumed": 0, "retries": 0,
+             "requests": 0, "connections": 0, "chunks": n, "url_refreshes": 0}
+    url_lock = threading.Lock()
+    url_state = {"urls": list(urls), "generation": 0}
+
+    def refresh_if_stale(generation):
+        if refresh_urls is None:
+            return False
+        # Only one worker refreshes a generation. Others adopt its result.
+        with url_lock:
+            if generation != url_state["generation"]:
+                return True
+            if stats["url_refreshes"] >= 2:
+                return False
+            fresh = list(refresh_urls())
+            if not fresh:
+                raise RuntimeError("download URL refresh returned no nodes")
+            url_state["urls"] = fresh
+            url_state["generation"] += 1
+            stats["url_refreshes"] += 1
+            return True
+    with DownloadLock(out_path + ".pandirect.lock"):
+        if os.path.exists(out_path):
+            raise RuntimeError("output file already exists; choose another output path")
+        os.makedirs(cache, exist_ok=True)
+        manifest = dict(spec, completed={})
+        if os.path.exists(manifest_path):
+            try:
+                with open(manifest_path, encoding="utf-8") as f:
+                    manifest = json.load(f)
+            except (OSError, ValueError):
+                raise RuntimeError("resume metadata is damaged; use another output path") from None
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("completed"), dict):
+                raise RuntimeError("resume metadata is damaged; use another output path")
+            if any(manifest.get(k) != v for k, v in spec.items()):
+                raise RuntimeError("resume data belongs to another file or chunk size; use another output path")
+        _write_json_atomic(manifest_path, manifest)
+        pending, completed = [], 0
+        for i in range(n):
+            path = os.path.join(cache, f"c_{i}")
+            size = min(chunk_size, total - i * chunk_size)
+            if (os.path.exists(path) and os.path.getsize(path) == size
+                    and manifest["completed"].get(str(i)) == _file_hash(path)):
+                stats["bytes_resumed"] += size
+                completed += 1
+            else:
+                if os.path.exists(path):
+                    os.remove(path)
+                manifest["completed"].pop(str(i), None)
+                pending.append(i)
+        _write_json_atomic(manifest_path, manifest)
+        print(f"downloading {total:,} bytes — {n} chunks x {threads} threads ({backend}); "
+              f"resumed {stats['bytes_resumed']:,} bytes -> {out_path}")
+        tasks, lock, stop = iter(pending), threading.Lock(), threading.Event()
+        errors = []
+        last_print = [time.monotonic()]
+
+        def worker(worker_id):
+            nonlocal completed
+            client = (HTTPRangeClient if backend == "http" else CurlRangeClient)(
+                creds, reuse=reuse_connections)
+            try:
+                while not stop.is_set():
+                    with lock:
+                        i = next(tasks, None)
+                    if i is None:
+                        return
+                    base = i * chunk_size
+                    end = min(base + chunk_size, total) - 1
+                    want = end - base + 1
+                    path = os.path.join(cache, f"c_{i}")
+                    last_error = "unknown transfer error"
+                    complete = False
+                    for attempt in range(max_attempts):
+                        if stop.is_set():
+                            return
+                        cur = os.path.getsize(path) if os.path.exists(path) else 0
+                        refreshed = False
+                        with url_lock:
+                            nodes = url_state["urls"]
+                            generation = url_state["generation"]
+                            # Keep each worker on its node, enabling connection reuse.
+                            url = nodes[(worker_id + attempt) % len(nodes)]
+                        try:
+                            client.fetch(url, base + cur, end, total, path, stop)
+                            complete = os.path.getsize(path) == want
+                        except (RangeError, OSError, http_client.HTTPException) as e:
+                            last_error = str(e) if isinstance(e, RangeError) else type(e).__name__
+                            if isinstance(e, RangeHTTPError) and e.status in (401, 403, 404, 410):
+                                refreshed = refresh_if_stale(generation)
+                                if refreshed:
+                                    client.close()
+                            # Only validated response prefixes can have been appended.
+                        now = os.path.getsize(path) if os.path.exists(path) else 0
+                        with lock:
+                            stats["bytes_received"] += max(0, now - cur)
+                        if complete:
+                            break
+                        # A full file after a framing error is not a completed range.
+                        if now >= want:
+                            os.remove(path)
+                        if attempt + 1 < max_attempts:
+                            with lock:
+                                stats["retries"] += 1
+                            if not refreshed and stop.wait(min(0.4 * 2 ** min(attempt, 4), 6.4)):
+                                return
+                    if not complete:
+                        with lock:
+                            errors.append(f"chunk {i}: {last_error}")
+                        stop.set()
+                        return
+                    digest = _file_hash(path)
+                    with lock:
+                        manifest["completed"][str(i)] = digest
+                        stats["bytes_downloaded"] += want
+                        _write_json_atomic(manifest_path, manifest)
+                        completed += 1
+                        now = time.monotonic()
+                        if now - last_print[0] >= 5 or completed == n:
+                            speed = stats["bytes_downloaded"] / max(now - started, 1e-6) / 1048576
+                            print(f"  [{completed}/{n}] {speed:.2f} MiB/s; retries {stats['retries']}")
+                            last_print[0] = now
+            finally:
+                client.close()
+                with lock:
+                    stats["requests"] += client.requests
+                    stats["connections"] += client.connections
+
+        with ThreadPoolExecutor(max_workers=threads) as executor:
+            futures = [executor.submit(worker, i) for i in range(min(threads, len(pending)))]
+            try:
+                for future in as_completed(futures):
+                    future.result()
+            except BaseException:
+                stop.set()
+                raise
+        if errors:
+            raise RuntimeError(errors[0] + f"; verified chunks retained in {cache}")
+        stage = os.path.join(cache, "assembled")
+        with open(stage, "wb") as dst:
             for i in range(n):
-                with open(os.path.join(tmpd, f"c_{i}"), "rb") as c:
-                    f.write(c.read())
-    finally:
-        shutil.rmtree(tmpd, ignore_errors=True)
-    dt = time.time() - t0
-    print(f"downloaded in {dt:.0f}s ({total / 1024 / 1024 / max(dt, 1e-6):.2f} MB/s average)")
+                with open(os.path.join(cache, f"c_{i}"), "rb") as src:
+                    shutil.copyfileobj(src, dst)
+        verify_output(stage, total, expected_md5=expected_md5)
+        os.replace(stage, out_path)
+        shutil.rmtree(cache)
+    stats["seconds"] = time.monotonic() - started
+    stats["mib_per_second"] = stats["bytes_downloaded"] / max(stats["seconds"], 1e-6) / 1048576
+    print(f"downloaded in {stats['seconds']:.1f}s ({stats['mib_per_second']:.2f} MiB/s new data; "
+          f"{stats['connections']} connections, {stats['requests']} requests)")
+    return stats
 
 
-def verify_output(path: str, expect: int = None) -> None:
+def verify_output(path: str, expect: int = None, *, expected_md5=None) -> None:
     sz = os.path.getsize(path)
     if expect is not None and sz != expect:
-        die(f"size mismatch: got {sz:,}, expected {expect:,}")
+        raise RuntimeError(f"size mismatch: got {sz:,}, expected {expect:,}")
     print(f"size check OK ({sz:,} bytes)")
+    if expected_md5:
+        if _file_hash(path, "md5").lower() != expected_md5.lower():
+            raise RuntimeError("file MD5 does not match the remote metadata")
+        print("MD5 check OK")
     with open(path, "rb") as f:
         head = f.read(4)
-    if head[:4] == b"PK\x03\x04":
+    if head == b"PK\x03\x04":
+        import zipfile
         try:
-            import zipfile
             with zipfile.ZipFile(path) as z:
                 bad = z.testzip()
-            print("zip CRC check: " + ("OK (all entries)" if bad is None
-                                        else f"CORRUPT entry {bad}"))
         except Exception as e:
-            print(f"zip CRC check skipped: {e}")
+            raise RuntimeError(f"ZIP validation failed: {type(e).__name__}") from None
+        if bad is not None:
+            raise RuntimeError("ZIP CRC validation failed")
+        print("zip CRC check OK (all entries)")
 
 
 def unique_out(outdir: str, name: str) -> str:
@@ -578,14 +920,49 @@ def unique_out(outdir: str, name: str) -> str:
     return p
 
 
-def fetch_one(creds, urls, size, out_path, threads, print_urls) -> None:
+def own_file_metadata(creds, path):
+    query = urlencode({"target": json.dumps([path], ensure_ascii=False), "dlink": 0,
+                       "web": 1, "app_id": 250528, "clienttype": 0})
+    data = jload(http("https://pan.baidu.com/api/filemetas?" + query,
+                      headers=["Cookie: " + pan_cookie(creds), "User-Agent: " + UA_BROWSER]))
+    items = (data or {}).get("info") or []
+    if not data or data.get("errno") != 0 or len(items) != 1 or items[0].get("errno", 0):
+        die("could not read file metadata for safe download/resume")
+    meta = items[0]
+    if meta.get("isdir") or not meta.get("fs_id") or meta.get("size") is None:
+        die("download requires metadata for a regular file")
+    return meta
+
+
+def file_identity(creds, metadata):
+    return json.dumps([creds["uid"], metadata["fs_id"], metadata.get("path"),
+                       metadata["size"], metadata.get("server_mtime"), metadata.get("md5")])
+
+
+def fetch_one(creds, urls, size, out_path, threads, print_urls, *,
+              backend="http", chunk_size=CHUNK, metadata=None) -> None:
     if print_urls:
         for u in urls:
             print(u)
-        print(f"# request with: User-Agent: {UA_NETDISK}  Cookie: BDUSS=<yours>")
+        print(f"# request with: User-Agent: {UA_NETDISK}  Cookie: BDUSS=<yours>", file=sys.stderr)
         return
-    download_parallel(creds, urls, size, out_path, threads)
-    verify_output(out_path, size)
+    identity = None
+    expected_md5 = None
+    if metadata:
+        identity = file_identity(creds, metadata)
+        expected_md5 = metadata.get("md5")
+        # Some responses do not provide an ordinary MD5; don't invent a checksum.
+        if not expected_md5 or not re.fullmatch(r"[0-9a-fA-F]{32}", expected_md5):
+            expected_md5 = None
+    def refresh():
+        fresh_meta = own_file_metadata(creds, metadata["path"])
+        if file_identity(creds, fresh_meta) != identity:
+            raise RuntimeError("remote file changed while downloading; cached chunks were retained")
+        return locatedownload(creds, metadata["path"])
+
+    download_parallel(creds, urls, size, out_path, threads, backend=backend,
+                      chunk_size=chunk_size, source_id=identity, expected_md5=expected_md5,
+                      refresh_urls=refresh if metadata and metadata.get("path") else None)
 
 
 def cmd_get(args) -> None:
@@ -597,12 +974,14 @@ def cmd_get(args) -> None:
 
     if args.path:  # file already in the user's own netdisk
         urls = locatedownload(creds, args.path)
-        size = url_size(urls[0])
-        if not size:
-            die("node URL lacks a size param — cannot verify download")
+        metadata = own_file_metadata(creds, args.path) if not args.print_urls else None
+        size = metadata["size"] if metadata else url_size(urls[0])
+        if size is None:
+            die("cannot determine download size")
         name = args.path.rstrip("/").split("/")[-1]
         out = unique_out(args.outdir, name or "file")
-        fetch_one(creds, urls, size, out, args.threads, args.print_urls)
+        fetch_one(creds, urls, size, out, args.threads, args.print_urls,
+                  backend=args.backend, chunk_size=args.chunk_size * CHUNK, metadata=metadata)
         if not args.print_urls:
             print(f"saved: {out}")
         return
@@ -622,10 +1001,10 @@ def cmd_get(args) -> None:
         files = [f for f in share["files"] if not f["isdir"]]
         if not files:
             die("no downloadable files in this share (folder shares are not "
-                "supported yet — v0.1 handles files only)")
+                "supported yet — only individual files can be downloaded)")
         if any(f["isdir"] for f in share["files"]):
-            print("note: folders in this share were skipped (unsupported in v0.1)")
-        print(f"transferring {len(files)} file(s) into your netdisk ({args.dest})…")
+            print("note: folders in this share were skipped (folder downloads are not supported)", file=sys.stderr)
+        print(f"transferring {len(files)} file(s) into your netdisk ({args.dest})…", file=sys.stderr)
         items = transfer(creds, share, [f["fs_id"] for f in files], args.dest)
         by_from = {it["from_fs_id"]: it for it in items}
         for f in files:
@@ -633,11 +1012,13 @@ def cmd_get(args) -> None:
             if not it or not it.get("to"):
                 die(f"transfer result missing for {f['name']}")
             urls = locatedownload(creds, it["to"])
-            size = url_size(urls[0]) or f["size"]
-            if not size:
+            metadata = own_file_metadata(creds, it["to"]) if not args.print_urls else None
+            size = metadata["size"] if metadata else (url_size(urls[0]) or f["size"])
+            if size is None:
                 die(f"cannot determine size for {f['name']}")
             out = unique_out(args.outdir, f["name"])
-            fetch_one(creds, urls, size, out, args.threads, args.print_urls)
+            fetch_one(creds, urls, size, out, args.threads, args.print_urls,
+                      backend=args.backend, chunk_size=args.chunk_size * CHUNK, metadata=metadata)
             if not args.print_urls:
                 print(f"saved: {out}")
     finally:
@@ -647,7 +1028,6 @@ def cmd_get(args) -> None:
 # ------------------------------------------------------------------------ CLI
 
 def main() -> None:
-    need_curl()
     p = argparse.ArgumentParser(prog="pandirect.py", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--version", action="version", version=VERSION)
@@ -668,15 +1048,28 @@ def main() -> None:
     pg.add_argument("--list", action="store_true", help="list share files and exit")
     pg.add_argument("--print-urls", action="store_true",
                     help="print download urls (for aria2/IDM) instead of downloading")
-    pg.add_argument("--threads", type=int, default=8, help="parallel range threads")
+    pg.add_argument("--threads", type=int, choices=range(1, 33), default=8, metavar="1..32",
+                    help="parallel range threads (default: 8)")
+    pg.add_argument("--backend", choices=("http", "curl"), default="http",
+                    help="HTTP reuses connections; curl supports configured proxies")
+    pg.add_argument("--chunk-size", type=int, choices=range(1, 65), default=1, metavar="MiB",
+                    help="range size in MiB (default: 1; changing it cannot reuse old chunks)")
 
     args = p.parse_args()
     if args.cmd == "login":
+        need_curl()
         cmd_login(args)
     elif args.cmd == "whoami":
         cmd_whoami(args)
     elif args.cmd == "get":
-        cmd_get(args)
+        if not args.path or args.backend == "curl":
+            need_curl()
+        try:
+            cmd_get(args)
+        except (RuntimeError, ValueError, OSError) as e:
+            die(str(e))
+        except KeyboardInterrupt:
+            die("download interrupted; verified chunks have been retained for resume")
 
 
 if __name__ == "__main__":

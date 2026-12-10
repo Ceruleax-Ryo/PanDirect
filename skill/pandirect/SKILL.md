@@ -35,6 +35,14 @@ python scripts/pandirect.py get "<share_url>" -p <extract_code> -o <output_dir>
 - List a share without transferring anything → add `--list`.
 - Folder shares are unsupported; tell the user, download the files it contains.
 - Relay the final `saved: <path>` line to the user, plus any warnings.
+- The default HTTP download backend reuses connections. Use `--backend curl`
+  when a configured HTTP/HTTPS proxy is needed. `--threads` defaults to 8 and
+  `--chunk-size` to 1 MiB; measure before increasing either.
+- On failure, rerun the same command and output directory to reuse verified
+  chunks. Keep `<filename>.pandirect/`; changing the file identity or chunk size
+  requires a separate output path. A `.pandirect.lock` file may remain normally.
+- ZIP/MD5 validation errors are failures. Do not report an unverified file as
+  downloaded successfully.
 
 ## Rules
 

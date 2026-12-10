@@ -1,0 +1,315 @@
+import contextlib
+import hashlib
+import http.server
+import importlib.util
+import io
+import json
+from pathlib import Path
+import re
+import tempfile
+import threading
+import unittest
+import zipfile
+from unittest.mock import patch
+
+SPEC = importlib.util.spec_from_file_location('pandirect', Path(__file__).resolve().parents[1] / 'pandirect.py')
+pd = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(pd)
+BLOCK = 4096
+DATA = b'A' * BLOCK + b'B' * BLOCK + b'C' * 117
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *args):
+        pass
+
+    def handle(self):
+        try:
+            super().handle()
+        except (ConnectionResetError, ConnectionAbortedError):
+            pass  # Expected when a client rejects a response before reading its body.
+
+    def do_GET(self):
+        start, end = map(int, re.fullmatch(r'bytes=(\d+)-(\d+)', self.headers['Range']).groups())
+        with self.server.guard:
+            seq = len(self.server.seen)
+            self.server.seen.append((self.path, start, end, self.client_address[1]))
+        data = self.server.payload
+        body = data[start:end + 1]
+        if self.path == '/expired':
+            barrier = getattr(self.server, 'expired_barrier', None)
+            if barrier is not None:
+                barrier.wait(timeout=3)
+            self.send_response(403)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if self.path == '/ignore':
+            body = data
+            self.send_response(200)
+        elif self.path == '/fail-later' and start >= BLOCK:
+            self.send_response(503)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        else:
+            self.send_response(206)
+            range_start, range_end = start, end
+            if self.path == '/wrong':
+                range_start, range_end = 0, end - start
+                body = data[:end - start + 1]
+            self.send_header('Content-Range', f'bytes {range_start}-{range_end}/{len(data)}')
+        if self.path == '/encoded':
+            self.send_header('Content-Encoding', 'gzip')
+        length = len(body) + (1 if self.path == '/wrong-length' else 0)
+        self.send_header('Content-Length', str(length))
+        self.end_headers()
+        if self.path == '/interrupt-once' and seq == 0:
+            self.wfile.write(body[:len(body)//2])
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+
+class DownloadTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = Server(('127.0.0.1', 0), Handler)
+        cls.server.guard = threading.Lock()
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.out = Path(self.tmp.name) / 'out.bin'
+        self.server.seen = []
+        self.server.expired_barrier = None
+        self.server.payload = DATA
+        self.logs = io.StringIO()
+        self.redirect = contextlib.redirect_stdout(self.logs)
+        self.redirect.__enter__()
+        self.addCleanup(self.redirect.__exit__, None, None, None)
+
+    def run_download(self, path='/ok', **kw):
+        return pd.download_parallel({'bduss': 'TEST_ONLY'},
+            [f'http://127.0.0.1:{self.server.server_port}{path}'], len(self.server.payload),
+            str(self.out), threads=kw.pop('threads', 1), chunk_size=BLOCK,
+            source_id=kw.pop('source_id', 'fixture-v1'), max_attempts=kw.pop('max_attempts', 1), **kw)
+
+    def test_exact_ranges_and_keepalive(self):
+        stats = self.run_download()
+        self.assertEqual(self.out.read_bytes(), DATA)
+        self.assertEqual(stats['bytes_downloaded'], len(DATA))
+        self.assertEqual(stats['requests'], 3)
+        self.assertEqual(stats['connections'], 1)
+        self.assertEqual(len({r[3] for r in self.server.seen}), 1)
+        self.assertFalse(Path(str(self.out) + '.pandirect').exists())
+
+    def test_fresh_connection_control(self):
+        stats = self.run_download(reuse_connections=False)
+        self.assertEqual(stats['connections'], 3)
+        self.assertEqual(len({r[3] for r in self.server.seen}), 3)
+
+    def test_parallel_tail(self):
+        self.run_download(threads=3)
+        self.assertEqual(self.out.read_bytes(), DATA)
+
+    def test_reject_ignored_range(self):
+        with self.assertRaisesRegex(RuntimeError, 'expected HTTP 206'):
+            self.run_download('/ignore')
+        self.assertFalse(self.out.exists())
+
+    def test_reject_wrong_range(self):
+        with self.assertRaisesRegex(RuntimeError, 'Content-Range'):
+            self.run_download('/wrong')
+        self.assertFalse(self.out.exists())
+
+    def test_reject_encoding(self):
+        with self.assertRaisesRegex(RuntimeError, 'encoded response'):
+            self.run_download('/encoded')
+
+    def test_reject_wrong_length(self):
+        with self.assertRaisesRegex(RuntimeError, 'Content-Length'):
+            self.run_download('/wrong-length')
+
+    def test_interrupted_response_continues_at_exact_offset(self):
+        stats = self.run_download('/interrupt-once', max_attempts=2)
+        self.assertEqual(self.out.read_bytes(), DATA)
+        self.assertEqual(self.server.seen[1][1], BLOCK // 2)
+        self.assertEqual(stats['bytes_received'], len(DATA))
+        self.assertEqual(stats['bytes_downloaded'], len(DATA))
+        self.assertEqual(stats['retries'], 1)
+
+    def test_resume_verified_chunks_after_failure(self):
+        with self.assertRaises(RuntimeError):
+            self.run_download('/fail-later')
+        self.assertFalse(self.out.exists())
+        self.server.seen = []
+        stats = self.run_download()
+        self.assertEqual(self.out.read_bytes(), DATA)
+        self.assertEqual(stats['bytes_resumed'], BLOCK)
+        self.assertEqual(stats['bytes_downloaded'], len(DATA) - BLOCK)
+        self.assertEqual([r[1] for r in self.server.seen], [BLOCK, 2 * BLOCK])
+
+    def test_changed_identity_cannot_reuse_cache(self):
+        with self.assertRaises(RuntimeError):
+            self.run_download('/fail-later')
+        with self.assertRaisesRegex(RuntimeError, 'another file'):
+            self.run_download(source_id='fixture-v2')
+
+    def test_corrupt_cached_chunk_is_downloaded_again(self):
+        with self.assertRaises(RuntimeError):
+            self.run_download('/fail-later')
+        chunk = Path(str(self.out) + '.pandirect') / 'c_0'
+        chunk.write_bytes(b'x' * BLOCK)
+        self.server.seen = []
+        stats = self.run_download()
+        self.assertEqual(stats['bytes_resumed'], 0)
+        self.assertEqual(self.out.read_bytes(), DATA)
+
+    def test_md5_mismatch_not_published(self):
+        with self.assertRaisesRegex(RuntimeError, 'MD5'):
+            self.run_download(expected_md5='0' * 32)
+        self.assertFalse(self.out.exists())
+
+    def test_md5_match(self):
+        self.run_download(expected_md5=hashlib.md5(DATA).hexdigest())
+        self.assertEqual(self.out.read_bytes(), DATA)
+
+    def test_zero_bytes(self):
+        self.server.payload = b''
+        stats = self.run_download()
+        self.assertEqual(self.out.read_bytes(), b'')
+        self.assertEqual(stats['requests'], 0)
+
+    @unittest.skipUnless(pd.shutil.which(pd.CURL), 'curl unavailable')
+    def test_curl_validated_ranges(self):
+        self.run_download(backend='curl')
+        self.assertEqual(self.out.read_bytes(), DATA)
+
+    @unittest.skipUnless(pd.shutil.which(pd.CURL), 'curl unavailable')
+    def test_curl_rejects_ignored_range(self):
+        with self.assertRaises(RuntimeError):
+            self.run_download('/ignore', backend='curl')
+        self.assertFalse(self.out.exists())
+
+    def test_invalid_zip_fails(self):
+        self.server.payload = b'PK\x03\x04invalid'
+        with self.assertRaisesRegex(RuntimeError, 'ZIP validation failed'):
+            self.run_download()
+        self.assertFalse(self.out.exists())
+
+    def test_zip_crc_checked(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as z:
+            z.writestr('test.txt', DATA)
+        self.server.payload = buf.getvalue()
+        self.run_download()
+        self.assertIn('zip CRC check OK', self.logs.getvalue())
+
+    def test_zip_crc_corruption_fails(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as z:
+            z.writestr('test.txt', DATA)
+        corrupt = bytearray(buf.getvalue())
+        corrupt[30 + len('test.txt') + 3] ^= 1
+        self.server.payload = bytes(corrupt)
+        with self.assertRaisesRegex(RuntimeError, 'ZIP CRC'):
+            self.run_download()
+        self.assertFalse(self.out.exists())
+
+    def test_deflate_corruption_fails_cleanly(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr('test.txt', DATA)
+        corrupt = bytearray(buf.getvalue())
+        corrupt[30 + len('test.txt')] = 255
+        self.server.payload = bytes(corrupt)
+        with self.assertRaisesRegex(RuntimeError, 'ZIP'):
+            self.run_download()
+        self.assertFalse(self.out.exists())
+
+    def test_cookie_httponly(self):
+        jar = Path(self.tmp.name) / 'cookies'
+        jar.write_text('#HttpOnly_.baidu.com\tTRUE\t/\tTRUE\t0\tBDCLND\ttest\n', encoding='utf-8')
+        self.assertEqual(pd.cookie_from_jar(str(jar), 'BDCLND'), 'test')
+
+    def test_existing_output_is_never_overwritten(self):
+        self.out.write_bytes(b'existing user file')
+        with self.assertRaisesRegex(RuntimeError, 'already exists'):
+            self.run_download()
+        self.assertEqual(self.out.read_bytes(), b'existing user file')
+        self.assertEqual(self.server.seen, [])
+
+    def test_same_output_locked(self):
+        lock = Path(self.tmp.name) / 'lock'
+        with pd.DownloadLock(str(lock)):
+            with self.assertRaisesRegex(RuntimeError, 'another download'):
+                with pd.DownloadLock(str(lock)):
+                    self.fail('acquired concurrent lock')
+        with pd.DownloadLock(str(lock)):
+            pass
+
+    def test_expired_urls_refresh_once_for_concurrent_workers(self):
+        self.server.expired_barrier = threading.Barrier(3)
+        calls = []
+        def refresh():
+            calls.append(True)
+            return [f'http://127.0.0.1:{self.server.server_port}/ok']
+        stats = self.run_download('/expired', threads=3, max_attempts=2, refresh_urls=refresh)
+        self.assertEqual(self.out.read_bytes(), DATA)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(stats['url_refreshes'], 1)
+        self.assertEqual(stats['requests'], 6)
+
+    def test_url_refresh_is_bounded(self):
+        calls = []
+        def refresh():
+            calls.append(True)
+            return [f'http://127.0.0.1:{self.server.server_port}/expired']
+        with self.assertRaisesRegex(RuntimeError, 'HTTP 206'):
+            self.run_download('/expired', max_attempts=3, refresh_urls=refresh)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(self.out.exists())
+
+    def test_refresh_cannot_mix_changed_remote_file(self):
+        meta = {'fs_id': 1, 'path': '/file', 'size': len(DATA), 'server_mtime': 1, 'md5': 'a' * 32}
+        changed = dict(meta, server_mtime=2)
+        def request_refresh(*args, **kwargs):
+            kwargs['refresh_urls']()
+        with patch.object(pd, 'download_parallel', side_effect=request_refresh), patch.object(pd, 'own_file_metadata', return_value=changed), patch.object(pd, 'locatedownload') as locate:
+            with self.assertRaisesRegex(RuntimeError, 'remote file changed'):
+                pd.fetch_one({'uid': 1, 'bduss': 'TEST_ONLY'}, ['https://unused'], len(DATA), str(self.out), 1, False, metadata=meta)
+        locate.assert_not_called()
+
+    def test_proxy_is_not_silently_bypassed(self):
+        with patch.object(pd, 'getproxies', return_value={'all': 'http://not-used.invalid'}), patch.object(pd, 'proxy_bypass', return_value=False):
+            with self.assertRaisesRegex(RuntimeError, '--backend curl'):
+                self.run_download()
+        self.assertEqual(self.server.seen, [])
+
+    def test_redirect_trust(self):
+        self.assertTrue(pd._trusted_redirect('https://a.baidupcs.com/x', 'https://b.baidupcs.com/y'))
+        self.assertFalse(pd._trusted_redirect('https://a.baidupcs.com/x', 'http://a.baidupcs.com/y'))
+        self.assertFalse(pd._trusted_redirect('https://a.baidupcs.com/x', 'https://baidupcs.com.evil.test/y'))
+
+
+if __name__ == '__main__':
+    unittest.main()
