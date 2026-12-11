@@ -41,7 +41,7 @@ from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen, getproxies, proxy_bypass
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 UA_BROWSER = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
@@ -233,12 +233,30 @@ def submit_sms(s: Session, phone: str, code: str, tok: str, gid: str):
           headers=["Content-Type: application/x-www-form-urlencoded",
                    "Referer: https://passport.baidu.com/v2/?login&tpl=netdisk"],
           capture=hdrf)
-    headers = open(hdrf, encoding="utf-8", errors="replace").read()
-    m = re.search(r"BDUSS=([^;\s\r\n]+)", headers)
-    if not m:
-        die("login rejected — wrong SMS code or it expired (rerun login to resend)")
-    st = re.search(r"STOKEN=([^;\s\r\n]+)", headers)
-    return m.group(1), (st.group(1) if st else "")
+    try:
+        with open(hdrf, encoding="utf-8", errors="replace") as f:
+            headers = f.read()
+        m = re.search(r"BDUSS=([^;\s\r\n]+)", headers)
+        if not m:
+            die("login rejected — wrong SMS code or it expired (rerun login to resend)")
+        st = re.search(r"STOKEN=([^;\s\r\n]+)", headers)
+        bduss, stoken = m.group(1), (st.group(1) if st else "")
+    finally:
+        # The captured response headers carry Set-Cookie credentials; remove
+        # them on every path, including the rejected-code exit above.
+        try:
+            os.remove(hdrf)
+        except OSError:
+            pass
+    # Success: the login jar now holds BDUSS as well, so drop it and keep
+    # credentials.json as the only persisted copy. A rejected code raises
+    # before this point, leaving the jar in place for an immediate retry
+    # with the correct code within the SMS window.
+    try:
+        os.remove(s.jar)
+    except OSError:
+        pass
+    return bduss, stoken
 
 
 def get_uid(bduss: str, stoken: str) -> int:
@@ -267,6 +285,19 @@ def load_creds():
         return None
 
 
+def save_creds(creds: dict) -> None:
+    """Persist credentials owner-only (0o600), including on overwrite."""
+    fd = os.open(CRED_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        # The O_CREAT mode is ignored when the file already exists, so re-tighten
+        # files written permissively by earlier versions.
+        os.fchmod(fd, 0o600)
+    except (AttributeError, OSError):
+        pass  # Windows: the OS enforces per-user access to the profile dir
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(creds, f)
+
+
 def cmd_login(args) -> None:
     os.makedirs(CONFIG_DIR, exist_ok=True)
     phone = (args.phone or "").strip()
@@ -286,9 +317,8 @@ def cmd_login(args) -> None:
         s = Session(LOGIN_JAR)
         bduss, stoken = submit_sms(s, phone, args.code.strip(), p["token"], p["gid"])
         uid = get_uid(bduss, stoken)
-        with open(CRED_FILE, "w", encoding="utf-8") as f:
-            json.dump({"bduss": bduss, "stoken": stoken, "uid": uid,
-                       "phone": phone, "saved_at": int(time.time())}, f)
+        save_creds({"bduss": bduss, "stoken": stoken, "uid": uid,
+                    "phone": phone, "saved_at": int(time.time())})
         os.remove(PENDING_FILE)
         print(f"login OK (uid={uid}) — credentials cached at {CRED_FILE}")
         return
@@ -318,9 +348,8 @@ def cmd_login(args) -> None:
         if code:
             bduss, stoken = submit_sms(s, phone, code, tok, gid)
             uid = get_uid(bduss, stoken)
-            with open(CRED_FILE, "w", encoding="utf-8") as f:
-                json.dump({"bduss": bduss, "stoken": stoken, "uid": uid,
-                           "phone": phone, "saved_at": int(time.time())}, f)
+            save_creds({"bduss": bduss, "stoken": stoken, "uid": uid,
+                        "phone": phone, "saved_at": int(time.time())})
             os.remove(PENDING_FILE)
             print(f"login OK (uid={uid}) — credentials cached at {CRED_FILE}")
             return

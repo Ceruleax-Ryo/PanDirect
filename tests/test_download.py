@@ -4,6 +4,7 @@ import http.server
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -309,6 +310,63 @@ class DownloadTests(unittest.TestCase):
         self.assertTrue(pd._trusted_redirect('https://a.baidupcs.com/x', 'https://b.baidupcs.com/y'))
         self.assertFalse(pd._trusted_redirect('https://a.baidupcs.com/x', 'http://a.baidupcs.com/y'))
         self.assertFalse(pd._trusted_redirect('https://a.baidupcs.com/x', 'https://baidupcs.com.evil.test/y'))
+
+
+class CredentialHygieneTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.old_config, self.old_cred = pd.CONFIG_DIR, pd.CRED_FILE
+        pd.CONFIG_DIR = self.tmp.name
+        pd.CRED_FILE = str(Path(self.tmp.name) / 'credentials.json')
+
+    def tearDown(self):
+        pd.CONFIG_DIR, pd.CRED_FILE = self.old_config, self.old_cred
+
+    def fake_session(self, jar, bduss='BDUSS_VALUE'):
+        cookie = (f'Set-Cookie: BDUSS={bduss}; domain=.baidu.com; httponly\r\n'
+                  if bduss else '')
+        class FakeSession:
+            def __init__(self):
+                self.jar = jar
+            def req(self, args, timeout=30, headers=None, capture=None):
+                Path(capture).write_text(
+                    'HTTP/1.1 200 OK\r\n' + cookie +
+                    'Set-Cookie: STOKEN=STOKEN_VALUE; domain=.baidu.com\r\n',
+                    encoding='utf-8')
+        return FakeSession()
+
+    def test_submit_sms_success_removes_capture_and_jar(self):
+        jar = Path(self.tmp.name) / 'login.jar'
+        jar.write_text('#HttpOnly_.passport.baidu.com\tTRUE\t/\tTRUE\t0\tBDUSS\tX\n',
+                       encoding='utf-8')
+        bduss, stoken = pd.submit_sms(self.fake_session(str(jar)), '13800138000',
+                                     '123456', 'token', 'GID')
+        self.assertEqual((bduss, stoken), ('BDUSS_VALUE', 'STOKEN_VALUE'))
+        self.assertFalse((Path(self.tmp.name) / 'login_hdr.txt').exists())
+        self.assertFalse(jar.exists())
+
+    def test_submit_sms_rejected_code_removes_capture_keeps_jar(self):
+        jar = Path(self.tmp.name) / 'login.jar'
+        jar.write_text('#HttpOnly_.passport.baidu.com\tTRUE\t/\tTRUE\t0\tBDUSS\tX\n',
+                       encoding='utf-8')
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                pd.submit_sms(self.fake_session(str(jar), bduss=None), '13800138000',
+                              '000000', 'token', 'GID')
+        self.assertFalse((Path(self.tmp.name) / 'login_hdr.txt').exists())
+        self.assertTrue(jar.exists())  # survives for a retry with the correct code
+
+    def test_save_creds_writes_private_file(self):
+        pd.save_creds({'bduss': 'X', 'uid': 1})
+        with open(pd.CRED_FILE, encoding='utf-8') as f:
+            self.assertEqual(json.load(f), {'bduss': 'X', 'uid': 1})
+        if os.name == 'posix':
+            import stat
+            self.assertEqual(stat.S_IMODE(os.stat(pd.CRED_FILE).st_mode), 0o600)
+            os.chmod(pd.CRED_FILE, 0o644)  # a file left permissive by v1.0.0
+            pd.save_creds({'bduss': 'Y'})
+            self.assertEqual(stat.S_IMODE(os.stat(pd.CRED_FILE).st_mode), 0o600)
 
 
 if __name__ == '__main__':
