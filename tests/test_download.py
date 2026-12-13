@@ -104,15 +104,52 @@ class DownloadTests(unittest.TestCase):
         self.server.expired_barrier = None
         self.server.payload = DATA
         self.logs = io.StringIO()
-        self.redirect = contextlib.redirect_stdout(self.logs)
-        self.redirect.__enter__()
-        self.addCleanup(self.redirect.__exit__, None, None, None)
+        self.diagnostics = io.StringIO()
+        streams = contextlib.ExitStack()
+        self.addCleanup(streams.close)
+        streams.enter_context(contextlib.redirect_stdout(self.logs))
+        streams.enter_context(contextlib.redirect_stderr(self.diagnostics))
 
     def run_download(self, path='/ok', **kw):
         return pd.download_parallel({'bduss': 'TEST_ONLY'},
             [f'http://127.0.0.1:{self.server.server_port}{path}'], len(self.server.payload),
             str(self.out), threads=kw.pop('threads', 1), chunk_size=BLOCK,
             source_id=kw.pop('source_id', 'fixture-v1'), max_attempts=kw.pop('max_attempts', 1), **kw)
+
+    def test_selected_share_file_from_preview_to_disk(self):
+        self.server.payload = b'A' * pd.CHUNK + DATA
+        size = len(self.server.payload)
+        node = f'http://127.0.0.1:{self.server.server_port}/ok'
+        share_page = {"shareid": 10, "share_uk": 20, "currentSekey": "fixture",
+                      "file_list": {"total": 1, "list": [
+                          {"isdir": 1, "fs_id": 22, "path": "/folder"}]}}
+        listing = {"errno": 0, "list": [
+            {"isdir": 0, "fs_id": 23, "path": "/folder/file.bin", "size": size},
+            {"isdir": 0, "fs_id": 24, "path": "/folder/skip.txt", "size": 12}]}
+        transfer = {"errno": 0, "extra": {"list": [
+            {"from_fs_id": 23, "to_fs_id": 55, "to": "/file.bin"}]}}
+        metadata = {"errno": 0, "info": [{"fs_id": 55, "path": "/file.bin", "size": size,
+                                         "md5": hashlib.md5(self.server.payload).hexdigest()}]}
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(patch.object(pd, 'need_curl'))
+            patches.enter_context(patch.object(pd, 'load_creds', return_value={'uid': 1, 'bduss': 'TEST_ONLY'}))
+            patches.enter_context(patch.object(pd.Session, 'req', side_effect=[b'', json.dumps(share_page).encode()]))
+            responses = [listing, transfer, metadata, {'urls': [{'url': node}]}]
+            api = patches.enter_context(patch.object(pd, 'http', side_effect=[json.dumps(x).encode() for x in responses]))
+            code = pd.main(['get', 'https://pan.baidu.com/s/example', '--select', '23',
+                            '-o', self.tmp.name, '--json'])
+        self.assertEqual(code, 0, self.logs.getvalue())
+        result = json.loads(self.logs.getvalue())['results'][0]
+        self.assertIn('fsidlist=%5B23%5D', api.call_args_list[1].kwargs['post'])
+        self.assertEqual(result['status'], 'saved')
+        self.assertEqual(result['stats']['requests'], 2)
+        self.assertEqual(result['transferred_to'], '/file.bin')
+        target = Path(self.tmp.name) / 'folder' / 'file.bin'
+        self.assertEqual(Path(result['output']).resolve(), target.resolve())
+        self.assertEqual(target.read_bytes(), self.server.payload)
+        self.assertFalse((target.parent / 'skip.txt').exists())
+        self.assertIn('100.0%', self.diagnostics.getvalue())
+        self.assertIn('MD5 verified', self.diagnostics.getvalue())
 
     def test_exact_ranges_and_keepalive(self):
         stats = self.run_download()

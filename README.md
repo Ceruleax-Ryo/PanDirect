@@ -1,82 +1,83 @@
 # PanDirect
 
-Download [Baidu Netdisk](https://pan.baidu.com) files from the command line using your own account. Supports parallel downloads, connection reuse, resumable transfers and file verification.
+Download files and folders from Baidu Netdisk with a single Python script. Pick the files you want, track progress and resume interrupted downloads. No desktop client or third-party Python packages required.
 
-## Requirements
-
-- Python 3.8+; no third-party Python packages.
-- `curl` on PATH for SMS login, share links and the optional curl download backend.
-
-Download and extract the latest [release](https://github.com/Ceruleax-Ryo/PanDirect/releases/latest), then run the commands below from the project directory.
+PanDirect uses your own account. **Shared files are copied into your netdisk before download.** Account speed and transfer limits still apply.
 
 ## Quick start
 
-Log in with the phone number linked to your Baidu account:
+Use Python 3.8+ and `curl` on `PATH`. Run these commands from the project directory. Older releases may have fewer options.
 
 ```sh
-python pandirect.py login --phone <phone>
+python pandirect.py login --phone <number>
+python pandirect.py whoami
+python pandirect.py get "https://pan.baidu.com/s/<share-id>" -p <code> -o downloads/
+python pandirect.py get --path "/Reports/summary.pdf" -o downloads/
 ```
 
-Enter the SMS code when prompted. In a non-interactive terminal, complete login with:
+Enter the SMS code when prompted or repeat `login` with `--code <code>`. Omit `-p` for shares without an extract code.
+
+## Choose files
+
+A single file downloads directly. Folders and multi-file shares require confirmation, even when filtering leaves one match. Use `--list` to preview without transferring or downloading anything.
 
 ```sh
-python pandirect.py login --phone <phone> --code <sms-code>
+python pandirect.py get --path "/Reports" --include "*.pdf" --exclude "draft*" --list
+python pandirect.py get --path "/Reports" --include "*.pdf" --exclude "draft*"
 ```
 
-Download a shared file, or a file already in your netdisk:
+```text
+   1      2.0 MiB  docs/guide.pdf  (ID 8101)
+   2     16.0 MiB  docs/slides.pdf  (ID 8102)
+Select numbers (1,3-5), type all, or press Enter to cancel: 1
+Proceed to download 1 file(s) (2.0 MiB)? [y/N] y
+```
+
+- At the prompt, enter row numbers or ranges. Press Enter to cancel. `--lang zh` enables Chinese selection prompts.
+- On the command line, use `--select 8101,8102` with **file IDs** from a preview. `--all` confirms every current match.
+- Repeat `--include` to match any pattern. `--exclude` takes priority. Patterns are case-sensitive and match filenames or relative paths if they contain `/`.
+- Files download one at a time with parallel connections. Local folders keep their relative paths. `--dest` sets the netdisk folder for shared files (default `/`).
+
+## Automation
+
+Add `--json` after any subcommand for one JSON result on stdout. Progress goes to stderr. Both `--json` and `--non-interactive` disable prompts.
 
 ```sh
-python pandirect.py get "https://pan.baidu.com/s/<share-id>" -p <extract-code> -o downloads/
-python pandirect.py get --path "/netdisk/path/file.zip" -o downloads/
+python pandirect.py get --path "/Reports" --list --json
+python pandirect.py get --path "/Reports" --select 8101 --json
 ```
 
-Omit `-p` for shares without an extract code. Shared files are transferred into your own netdisk before downloading.
+If `requires_selection` is true, ask the user to choose from `files`. Keep IDs as strings. Check `results` for each file's `status`, `output` or `error`.
 
-## Commands and options
-
-| Command | Description |
-|---|---|
-| `whoami` | Check the cached login session |
-| `get <url> --list` | List a share without transferring files |
-| `get … --print-urls` | Print CDN URLs for an external downloader; the indicated User-Agent and your BDUSS cookie are also required |
-| `get --help` | Show all download options |
-
-| Option | Default | Description |
-|---|---|---|
-| `-o, --outdir` | Current directory | Local output directory |
-| `--dest` | `/` | Netdisk destination for transferred shares |
-| `--threads` | `8` | Parallel connections, from 1 to 32 |
-| `--chunk-size` | `1` | Range size in MiB; larger values are experimental |
-| `--backend` | `http` | Python HTTP with connection reuse; choose `curl` for proxy support |
+| Exit | Meaning |
+| --- | --- |
+| `0` | Success. For login, `sms_pending` means a code is still required |
+| `1` | Request failed or every file failed |
+| `2` | Invalid arguments or unknown file ID |
+| `3` | Login required or session verification failed |
+| `4` | Selection required, cancelled or empty |
+| `5` | Some files failed. Retry only those files |
+| `130` | Interrupted |
 
 ## Resume and configuration
 
-To resume a failed download, rerun the command with the same file, output directory and chunk size. Keep the adjacent `<filename>.pandirect/` directory: it stores verified, completed chunks. Thread count and backend may change between runs. The `.pandirect.lock` file can remain after exit without an active lock.
+Keep `<filename>.pandirect/` next to the output file. Resume with the same remote file, local path and `--chunk-size` (default 1 MiB). For a failed share download, use `--path` with the reported `transferred_to` path to avoid another transfer. Existing files are preserved. Downloads are checked for size, available MD5 and applicable ZIP integrity.
 
-Files are published only after size, available remote MD5 and applicable ZIP checks pass. Existing output files are preserved.
+The default HTTP backend reuses connections with `--threads 8`. Choose `--backend curl` for proxy support. Run `python pandirect.py get --help` for all options. In Windows Git Bash, prefix commands using `--path` with `MSYS_NO_PATHCONV=1`.
 
-Credentials are stored in `~/.pandirect/credentials.json`; delete it to log out. Set `PANDIRECT_CONFIG_DIR` to use another configuration directory, or `PANDIRECT_CURL` to select a curl executable.
-
-On Windows Git Bash, prefix commands with `MSYS_NO_PATHCONV=1` when using `--path`.
-
-## Limitations
-
-- Individual files only; folders are skipped.
-- Download speeds remain subject to account and service limits.
-- The default HTTP download backend requires a direct connection. Use `--backend curl` with a proxy.
-- This unofficial client is not affiliated with Baidu. Automated use may be restricted by the service; use your own account responsibly.
+Delete `~/.pandirect/credentials.json` to remove the cached login. Set `PANDIRECT_CONFIG_DIR` to change the configuration directory or `PANDIRECT_CURL` to choose a curl executable.
 
 ## Development
 
 ```sh
 python -m unittest discover -s tests -v
-python tools/benchmark.py --path "/netdisk/path/file.zip" --json benchmark.json
+python tools/build.py
 ```
 
-The benchmark compares connection reuse and concurrency using bounded range downloads. Defaults: up to 128 MiB of file data, a 30-second budget per case, plus any pending read timeout. Short samples do not establish sustained download speed. See `python tools/benchmark.py --help` for options.
+The build packages the same `pandirect.py` in `dist/pandirect-cli.zip` and `dist/pandirect-skill.zip`. To install the agent skill, extract the latter into your agent's skills directory. Tests and developer tools stay out of both packages.
 
-To use PanDirect as an agent skill, copy [`skill/pandirect/`](skill/pandirect/) into your agent's skills directory.
+For an optional, bounded download benchmark, see `python tools/benchmark.py --help`.
 
 ## License and credits
 
-[MIT](LICENSE). Signing and endpoint implementation adapted from [BaiduPCS-Go](https://github.com/qjfoidnh/BaiduPCS-Go); additional reference: [baiduwp-php](https://github.com/yuantuo666/baiduwp-php).
+[MIT](LICENSE). PanDirect is an unofficial client and is not affiliated with Baidu. Use your own account and follow the service terms. Signing and endpoint implementation adapted from [BaiduPCS-Go](https://github.com/qjfoidnh/BaiduPCS-Go), with additional reference to [baiduwp-php](https://github.com/yuantuo666/baiduwp-php).

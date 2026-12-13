@@ -1,0 +1,31 @@
+"""Build the CLI and agent skill from a single copy of pandirect.py."""
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGES = {
+    'pandirect-cli.zip': {
+        'pandirect.py': 'pandirect.py',
+        'README.md': 'README.md',
+        'LICENSE': 'LICENSE',
+    },
+    'pandirect-skill.zip': {
+        'pandirect/SKILL.md': 'skill/pandirect/SKILL.md',
+        'pandirect/scripts/pandirect.py': 'pandirect.py',
+        'pandirect/LICENSE': 'LICENSE',
+    },
+}
+
+
+def build(directory):
+    directory.mkdir(exist_ok=True, parents=True)
+    for name, entries in PACKAGES.items():
+        path = directory / name
+        with ZipFile(path, 'w', compression=ZIP_DEFLATED) as archive:
+            for target, source in entries.items():
+                archive.write(ROOT / source, target)
+        print(path)
+
+
+if __name__ == '__main__':
+    build(ROOT / 'dist')

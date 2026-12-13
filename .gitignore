@@ -1,5 +1,32 @@
+# Python environments and tooling
 __pycache__/
-*.pyc
-.pandirect/
-downloads/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Build output and local reports
+/dist/
+/build/
+/benchmark.json
 *.log
+
+# Local configuration, downloads and resume data
+.env
+.pandirect/
+credentials.json
+pending_login.json
+login.jar
+login_hdr.txt
+downloads/
+*.pandirect/
+*.pandirect.lock
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

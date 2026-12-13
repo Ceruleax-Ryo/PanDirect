@@ -1,28 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PanDirect — download Baidu Netdisk (百度网盘) share links without the
-official desktop client, without a browser, and without third-party packages.
-
-Pipeline: share verify -> transfer to YOUR netdisk -> official client download
-channel (locatedownload) -> chunked parallel download -> integrity check.
-
-Subcommands
-  login --phone 13800138000                    send the SMS login code
-  login --phone 13800138000 --code 123456      finish login (cached)
-  whoami                                       show cached login status
-  get <share_url> [-p CODE] [-o DIR]           transfer + download a share
-  get --path /我的资源/xxx.zip [-o DIR]         download a file already in
-                                               your own netdisk
-
-WARNING: personal, low-frequency use of YOUR OWN account only. This tool does
-NOT unlock paid transfer speeds — free accounts download at free speeds. See
-README.md before using.
+PanDirect — download Baidu Netdisk files from the command line.
+Shared files are transferred into your own netdisk before downloading.
+Preview folders and multi-file shares with get --list or select files interactively.
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stdout
+from fnmatch import fnmatchcase
+import posixpath
 import hashlib
 from http import client as http_client
 import ssl
@@ -36,12 +25,12 @@ import sys
 import tempfile
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen, getproxies, proxy_bypass
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 
 UA_BROWSER = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
@@ -73,14 +62,23 @@ def ms() -> int:
     return int(time.time() * 1000)
 
 
-def die(msg: str) -> "NoReturn":  # type: ignore[name-defined]
-    print(f"error: {msg}", file=sys.stderr)
-    sys.exit(1)
+class CliError(SystemExit):
+    def __init__(self, message, code=1, **details):
+        super().__init__(code)
+        self.message = message
+        self.details = details
+
+    def __str__(self):
+        return self.message
+
+
+def die(msg, code=1, **details):
+    raise CliError(msg, code, **details)
 
 
 def need_curl() -> None:
     if shutil.which(CURL) is None:
-        die("curl not found on PATH (https://curl.se)")
+        die("curl not found. Check PATH or set PANDIRECT_CURL.")
 
 
 # ---------------------------------------------------------------- HTTP layer
@@ -114,7 +112,7 @@ def http(url: str, headers=None, post=None, capture=None, timeout: int = 30) -> 
     except HTTPError as e:
         response = e  # Preserve JSON error bodies, as the curl API helper did.
     except (URLError, OSError):
-        die("API connection failed (check network, proxy and TLS configuration)")
+        die("Connection failed. Check the network, proxy and TLS settings.")
     with response:
         if capture:
             with open(capture, "w", encoding="utf-8") as f:
@@ -178,8 +176,7 @@ def get_token(s: Session, gid: str) -> str:
            f"&gid={gid}&traceid=&_={tt}")
     d = jload(s.req([url]))
     if not d or str(d.get("errInfo", {}).get("no")) != "0":
-        die(f"getapi failed: {str(d)[:200]} "
-            "(the staticpage param is mandatory; a fresh BAIDUID fixes 302s)")
+        die("Could not start login. Try again later.")
     return d["data"]["token"]
 
 
@@ -209,9 +206,7 @@ def send_sms(s: Session, phone: str, gid: str) -> str:
     })
     d = jload(s.req([f"https://passport.baidu.com/v2/api/senddpass?{qs}"]))
     if not d or d.get("errno") != 0:
-        die(f"sending SMS failed: {str(d)[:200]} "
-            "(daily SMS caps exist — retry later, or use another number "
-            "bound to the same Baidu account)")
+        die("Could not send SMS. Check the phone number and daily SMS limit.")
     return tok
 
 
@@ -238,7 +233,7 @@ def submit_sms(s: Session, phone: str, code: str, tok: str, gid: str):
             headers = f.read()
         m = re.search(r"BDUSS=([^;\s\r\n]+)", headers)
         if not m:
-            die("login rejected — wrong SMS code or it expired (rerun login to resend)")
+            die("Invalid or expired SMS code. Check the code and try again.")
         st = re.search(r"STOKEN=([^;\s\r\n]+)", headers)
         bduss, stoken = m.group(1), (st.group(1) if st else "")
     finally:
@@ -298,40 +293,39 @@ def save_creds(creds: dict) -> None:
         json.dump(creds, f)
 
 
-def cmd_login(args) -> None:
+def cmd_login(args):
     os.makedirs(CONFIG_DIR, exist_ok=True)
     phone = (args.phone or "").strip()
     if not phone:
-        die("--phone is required (the number bound to your Baidu account)")
+        die("Use --phone with the number linked to your account.", 2)
+
+    def finish(session, code, token, gid):
+        bduss, stoken = submit_sms(session, phone, code, token, gid)
+        uid = get_uid(bduss, stoken)
+        save_creds({"bduss": bduss, "stoken": stoken, "uid": uid,
+                    "phone": phone, "saved_at": int(time.time())})
+        os.remove(PENDING_FILE)
+        print("Login successful. Session saved.")
+        return {"status": "logged_in"}
 
     if args.code:
         try:
             with open(PENDING_FILE, encoding="utf-8") as f:
                 p = json.load(f)
-        except Exception:
-            die("no pending SMS — run `login --phone ...` first to send one")
-        if p.get("phone") != phone:
-            die("phone differs from the pending SMS run")
-        if time.time() - p.get("ts", 0) > 600:
-            die("SMS expired (~10 min) — rerun login without --code to resend")
-        s = Session(LOGIN_JAR)
-        bduss, stoken = submit_sms(s, phone, args.code.strip(), p["token"], p["gid"])
-        uid = get_uid(bduss, stoken)
-        save_creds({"bduss": bduss, "stoken": stoken, "uid": uid,
-                    "phone": phone, "saved_at": int(time.time())})
-        os.remove(PENDING_FILE)
-        print(f"login OK (uid={uid}) — credentials cached at {CRED_FILE}")
-        return
+        except (OSError, ValueError):
+            die("Run login --phone first to request a code.", 3)
+        if p.get("phone") != phone or time.time() - p.get("ts", 0) > 600:
+            die("Phone mismatch or expired SMS code. Start login again.", 3)
+        return finish(Session(LOGIN_JAR), args.code.strip(), p["token"], p["gid"])
 
     # send a fresh code unless one was sent moments ago
     try:
         with open(PENDING_FILE, encoding="utf-8") as f:
             p = json.load(f)
         if p.get("phone") == phone and time.time() - p.get("ts", 0) < 600:
-            print(f"SMS already sent to {phone}. "
-                  "Rerun with --code <6-digit-code> (valid ~10 min).")
-            return
-    except Exception:
+            print("SMS sent. Run login again with --code to finish.")
+            return {"status": "sms_pending"}
+    except (OSError, ValueError):
         pass
 
     s = fresh_login_session()
@@ -340,37 +334,37 @@ def cmd_login(args) -> None:
     with open(PENDING_FILE, "w", encoding="utf-8") as f:
         json.dump({"phone": phone, "token": tok, "gid": gid, "ts": time.time()}, f)
 
-    if sys.stdin.isatty():
+    if not args.non_interactive and sys.stdin.isatty():
         try:
-            code = input(f"SMS sent to {phone}. Enter the 6-digit code: ").strip()
+            code = input("SMS sent. Enter the six-digit code: ").strip()
         except EOFError:
             code = ""
         if code:
-            bduss, stoken = submit_sms(s, phone, code, tok, gid)
-            uid = get_uid(bduss, stoken)
-            save_creds({"bduss": bduss, "stoken": stoken, "uid": uid,
-                        "phone": phone, "saved_at": int(time.time())})
-            os.remove(PENDING_FILE)
-            print(f"login OK (uid={uid}) — credentials cached at {CRED_FILE}")
-            return
-    print(f"SMS sent to {phone}. Next: pandirect.py login --phone {phone} --code XXXXXX")
+            return finish(s, code, tok, gid)
+    print("SMS sent. Run login again with --code to finish.")
+    return {"status": "sms_pending"}
 
 
-def cmd_whoami(_args) -> None:
+def require_account():
     creds = load_creds()
     if not creds:
-        die(f"not logged in — credentials not found at {CRED_FILE}")
+        die("Not logged in. Run pandirect.py login --phone <number> first.", 3)
+    return creds
+
+
+def cmd_whoami(_args):
+    creds = require_account()
     ck = (f"BDUSS={creds['bduss']}" +
           (f"; STOKEN={creds['stoken']}" if creds.get("stoken") else ""))
     d = jload(http("https://pan.baidu.com/rest/2.0/xpan/nas?method=uinfo"
                    "&clienttype=0&app_id=250528&web=1",
                    headers=["Cookie: " + ck, "User-Agent: " + UA_BROWSER]))
-    ok = bool(d and d.get("errno", 0) == 0)
-    age_d = (time.time() - creds.get("saved_at", 0)) / 86400
-    print(f"phone: {creds.get('phone')}  uid: {creds.get('uid')}  "
-          f"saved {age_d:.0f}d ago  session: {'valid' if ok else 'INVALID (re-login)'}")
-    if d and d.get("name"):
-        print(f"netdisk name: {d['name']}")
+    if not isinstance(d, dict) or not d:
+        die("Could not check session status. Check your connection and retry.")
+    if d.get("errno", 0) != 0:
+        die("Session verification failed. Log in again.", 3)
+    print(f"Logged in as {d.get('name', '')}  uid={creds.get('uid')}")
+    return {"status": "valid", "uid": str(creds.get("uid"))}
 
 
 # ------------------------------------------------------------- share resolve
@@ -379,67 +373,29 @@ def share_code_from_url(url: str) -> str:
     m = re.search(r"pan\.baidu\.com/(?:s/([A-Za-z0-9_-]+)|share/init\?surl=([A-Za-z0-9_-]+))",
                   url or "")
     if not m:
-        die(f"cannot parse share id from url: {url!r}")
+        die("Unrecognized Baidu Netdisk share URL.", 2)
     return m.group(1) or m.group(2)
 
 
-BLOCK_RE = re.compile(r"\{[^{}]*?\"fs_id\"\s*:\s*(\d+)[^{}]*\}", re.S)
-
-
-def _unesc(s):
-    try:
-        return json.loads('"' + s + '"')
-    except Exception:
-        return s
-
-
-def parse_files(html: str):
-    out, seen = [], set()
-    for m in BLOCK_RE.finditer(html):
-        fs = int(m.group(1))
-        if fs in seen:
-            continue
-        seen.add(fs)
-        b = m.group(0)
-
-        def g(pat, default=None):
-            mm = re.search(pat, b)
-            return mm.group(1) if mm else default
-
-        name = g(r'"server_filename"\s*:\s*"((?:[^"\\]|\\.)*)"') \
-            or g(r'"path"\s*:\s*"((?:[^"\\]|\\.)*)"') \
-            or f"file_{fs}"
-        out.append({
-            "fs_id": fs,
-            "name": _unesc(name).split("/")[-1],
-            "size": int(g(r'"size"\s*:\s*(\d+)', "0")),
-            "isdir": int(g(r'"isdir"\s*:\s*(\d+)', "0")),
-        })
-    return out
-
-
-def resolve_share(share_url: str, pwd: str):
+def resolve_share(share_url: str, pwd: str, tmp: str):
     full = share_code_from_url(share_url)
     surl = full[1:] if full.startswith("1") else full
-    tmp = tempfile.mkdtemp(prefix="bpdl_share_")
     s = Session(os.path.join(tmp, "cookies"))
     s.req(["-o", os.devnull, "https://pan.baidu.com/"])  # BAIDUID
 
     if pwd:
-        ok, last = False, None
+        ok = False
         for cand in (surl, full):  # community convention: try stripped first
             u = (f"https://pan.baidu.com/share/verify?surl={cand}&t={ms()}"
                  "&channel=chunlei&web=1&app_id=250528&clienttype=0")
             d = jload(s.req(["-X", "POST", "--data", f"pwd={pwd}&vcode=", u],
                             headers=["Content-Type: application/x-www-form-urlencoded",
                                      f"Referer: https://pan.baidu.com/s/{full}"]))
-            last = d
             if d and d.get("errno") == 0:
                 ok = True
                 break
         if not ok:
-            die(f"share code verification failed: "
-                f"{(last or {}).get('show_msg') or (last or {}).get('errmsg') or 'wrong code?'}")
+            die("Share verification failed. Check the extract code and expiration date.")
 
     html = s.req([f"https://pan.baidu.com/s/{full}"],
                  headers=["Referer: https://pan.baidu.com/"]).decode("utf-8", "replace")
@@ -452,16 +408,28 @@ def resolve_share(share_url: str, pwd: str):
     share_uk = first(r'"share_uk"\s*:\s*"?(\d+)"?')
     if not shareid or not share_uk:
         if "share/init" in html or "提取码" in html:
-            die("this share needs an extract code — pass it with -p/--pwd")
-        die("could not parse shareid/share_uk from the share page — "
-            "Baidu may have changed the page template (see README troubleshooting)")
+            die("This share requires an extract code. Supply it with -p.")
+        die("Could not read the share page. Check the link.")
     sekey = first(r'"currentSekey"\s*:\s*"([^"]+)"') \
         or cookie_from_jar(os.path.join(tmp, "cookies"), "BDCLND")
     if not sekey:
-        die("no sekey found (BDCLND cookie missing)")
-    files = parse_files(html)
+        die("Missing share details. Check the link and extract code.")
     return {"shareid": shareid, "uk": share_uk, "sekey": sekey,
-            "files": files, "tmp": tmp}
+            "referer": f"https://pan.baidu.com/s/{full}", "root": embedded_root(html)}
+
+
+def embedded_root(html):
+    """Use the share page only when it explicitly contains the complete root list."""
+    match = re.search(r'"file_list"\s*:\s*', html)
+    if match:
+        try:
+            data, _ = json.JSONDecoder().raw_decode(html, match.end())
+            if isinstance(data, dict) and isinstance(data.get("list"), list):
+                if data["list"] and int(data.get("total", -1)) == len(data["list"]):
+                    return data["list"]
+        except (ValueError, TypeError):
+            pass
+    return None
 
 
 def pan_cookie(creds: dict, sekey: str = None) -> str:
@@ -487,8 +455,7 @@ def transfer(creds: dict, share: dict, fs_ids, dest: str = "/"):
                             "Cookie: " + pan_cookie(creds, share["sekey"]),
                             "Referer: https://pan.baidu.com/"]))
     if not d or d.get("errno") != 0:
-        die(f"transfer failed: {str(d)[:200]} "
-            "(free accounts have monthly transfer quotas)")
+        die("Transfer failed. Check the destination, free space and transfer quota.")
     items = d.get("extra", {}).get("list", [])
     return [{"from_fs_id": it.get("from_fs_id"), "to": it.get("to"),
              "to_fs_id": it.get("to_fs_id")} for it in items]
@@ -515,16 +482,11 @@ def locatedownload(creds: dict, path: str):
                    headers=["User-Agent: " + UA_NETDISK,
                             "Cookie: " + f"BDUSS={bduss}"]))
     if not d or not d.get("urls"):
-        die(f"locatedownload failed: {str(d)[:250]}")
+        die("Could not get download URLs. Check your session and netdisk path.")
     urls = [u["url"] for u in d["urls"] if u.get("url")]
     if not urls:
-        die("locatedownload returned no CDN nodes")
+        die("No download nodes available.")
     return urls
-
-
-def url_size(url: str):
-    m = re.search(r"[?&]size=(\d+)", url)
-    return int(m.group(1)) if m else None
 
 
 class RangeError(Exception):
@@ -743,6 +705,18 @@ class DownloadLock:
         self.file.close()
 
 
+def progress_line(done, total, resumed, elapsed, retries):
+    fraction = done / total if total else 1
+    filled = int(fraction * 20)
+    rate = max(0, done - resumed) / max(elapsed, 0.001)
+    eta = "--:--:--"
+    if rate or done == total:
+        seconds = int((total - done) / rate) if rate else 0
+        eta = f"{seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}"
+    return (f"[{'#' * filled}{'-' * (20 - filled)}] {fraction:6.1%}  "
+            f"{format_size(rate)}/s  ETA {eta}  retries {retries}")
+
+
 def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int = 8,
                       *, backend="http", chunk_size=CHUNK, source_id=None,
                       expected_md5=None, reuse_connections=True, max_attempts=12,
@@ -800,28 +774,46 @@ def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int
             if any(manifest.get(k) != v for k, v in spec.items()):
                 raise RuntimeError("resume data belongs to another file or chunk size; use another output path")
         _write_json_atomic(manifest_path, manifest)
-        pending, completed = [], 0
+        pending = []
         for i in range(n):
             path = os.path.join(cache, f"c_{i}")
             size = min(chunk_size, total - i * chunk_size)
             if (os.path.exists(path) and os.path.getsize(path) == size
                     and manifest["completed"].get(str(i)) == _file_hash(path)):
                 stats["bytes_resumed"] += size
-                completed += 1
             else:
                 if os.path.exists(path):
                     os.remove(path)
                 manifest["completed"].pop(str(i), None)
                 pending.append(i)
         _write_json_atomic(manifest_path, manifest)
-        print(f"downloading {total:,} bytes — {n} chunks x {threads} threads ({backend}); "
-              f"resumed {stats['bytes_resumed']:,} bytes -> {out_path}")
+        print(f"Downloading {format_size(total)} with {threads} threads ({backend}), resumed {format_size(stats['bytes_resumed'])}")
         tasks, lock, stop = iter(pending), threading.Lock(), threading.Event()
         errors = []
-        last_print = [time.monotonic()]
+        active = {}
+
+        def progress(final=False):
+            with lock:
+                done = stats["bytes_downloaded"] + stats["bytes_resumed"]
+                # Also show partial blocks during long reads, even before the first chunk completes.
+                for path, want in active.items():
+                    try:
+                        partial = os.path.getsize(path)
+                    except OSError:
+                        partial = 0
+                    if backend == "curl":
+                        try:
+                            partial += os.path.getsize(path + ".response")
+                        except OSError:
+                            pass
+                    done += min(want, partial)
+                line = progress_line(done, total, stats["bytes_resumed"],
+                                     time.monotonic() - started, stats["retries"])
+            live = sys.stderr.isatty()
+            print(("\r" if live else "") + line, end="\n" if final or not live else "",
+                  file=sys.stderr, flush=True)
 
         def worker(worker_id):
-            nonlocal completed
             client = (HTTPRangeClient if backend == "http" else CurlRangeClient)(
                 creds, reuse=reuse_connections)
             try:
@@ -834,6 +826,8 @@ def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int
                     end = min(base + chunk_size, total) - 1
                     want = end - base + 1
                     path = os.path.join(cache, f"c_{i}")
+                    with lock:
+                        active[path] = want
                     last_error = "unknown transfer error"
                     complete = False
                     for attempt in range(max_attempts):
@@ -879,12 +873,7 @@ def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int
                         manifest["completed"][str(i)] = digest
                         stats["bytes_downloaded"] += want
                         _write_json_atomic(manifest_path, manifest)
-                        completed += 1
-                        now = time.monotonic()
-                        if now - last_print[0] >= 5 or completed == n:
-                            speed = stats["bytes_downloaded"] / max(now - started, 1e-6) / 1048576
-                            print(f"  [{completed}/{n}] {speed:.2f} MiB/s; retries {stats['retries']}")
-                            last_print[0] = now
+                        active.pop(path)
             finally:
                 client.close()
                 with lock:
@@ -892,15 +881,23 @@ def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int
                     stats["connections"] += client.connections
 
         with ThreadPoolExecutor(max_workers=threads) as executor:
-            futures = [executor.submit(worker, i) for i in range(min(threads, len(pending)))]
+            futures = {executor.submit(worker, i) for i in range(min(threads, len(pending)))}
             try:
-                for future in as_completed(futures):
-                    future.result()
+                last_print = time.monotonic()
+                interval = 0.5 if sys.stderr.isatty() else 5
+                while futures:
+                    finished, futures = wait(futures, timeout=interval, return_when=FIRST_COMPLETED)
+                    for future in finished:
+                        future.result()
+                    if futures and time.monotonic() - last_print >= interval:
+                        progress()
+                        last_print = time.monotonic()
             except BaseException:
                 stop.set()
                 raise
         if errors:
             raise RuntimeError(errors[0] + f"; verified chunks retained in {cache}")
+        progress(final=True)
         stage = os.path.join(cache, "assembled")
         with open(stage, "wb") as dst:
             for i in range(n):
@@ -911,8 +908,7 @@ def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int
         shutil.rmtree(cache)
     stats["seconds"] = time.monotonic() - started
     stats["mib_per_second"] = stats["bytes_downloaded"] / max(stats["seconds"], 1e-6) / 1048576
-    print(f"downloaded in {stats['seconds']:.1f}s ({stats['mib_per_second']:.2f} MiB/s new data; "
-          f"{stats['connections']} connections, {stats['requests']} requests)")
+    print(f"Finished in {stats['seconds']:.1f}s, average {stats['mib_per_second']:.2f} MiB/s")
     return stats
 
 
@@ -920,11 +916,11 @@ def verify_output(path: str, expect: int = None, *, expected_md5=None) -> None:
     sz = os.path.getsize(path)
     if expect is not None and sz != expect:
         raise RuntimeError(f"size mismatch: got {sz:,}, expected {expect:,}")
-    print(f"size check OK ({sz:,} bytes)")
+    print(f"Size verified ({sz:,} bytes)")
     if expected_md5:
         if _file_hash(path, "md5").lower() != expected_md5.lower():
             raise RuntimeError("file MD5 does not match the remote metadata")
-        print("MD5 check OK")
+        print("MD5 verified")
     with open(path, "rb") as f:
         head = f.read(4)
     if head == b"PK\x03\x04":
@@ -949,17 +945,19 @@ def unique_out(outdir: str, name: str) -> str:
     return p
 
 
-def own_file_metadata(creds, path):
+def own_file_metadata(creds, path, *, allow_dir=False):
     query = urlencode({"target": json.dumps([path], ensure_ascii=False), "dlink": 0,
                        "web": 1, "app_id": 250528, "clienttype": 0})
     data = jload(http("https://pan.baidu.com/api/filemetas?" + query,
                       headers=["Cookie: " + pan_cookie(creds), "User-Agent: " + UA_BROWSER]))
     items = (data or {}).get("info") or []
     if not data or data.get("errno") != 0 or len(items) != 1 or items[0].get("errno", 0):
-        die("could not read file metadata for safe download/resume")
+        die("Could not read file metadata. Check your netdisk path and session.")
     meta = items[0]
-    if meta.get("isdir") or not meta.get("fs_id") or meta.get("size") is None:
-        die("download requires metadata for a regular file")
+    if allow_dir and int(meta.get("isdir", 0)):
+        return meta
+    if int(meta.get("isdir", 0)) or not meta.get("fs_id") or meta.get("size") is None:
+        die("Missing file size or ID.")
     return meta
 
 
@@ -969,7 +967,7 @@ def file_identity(creds, metadata):
 
 
 def fetch_one(creds, urls, size, out_path, threads, print_urls, *,
-              backend="http", chunk_size=CHUNK, metadata=None) -> None:
+              backend="http", chunk_size=CHUNK, metadata=None):
     if print_urls:
         for u in urls:
             print(u)
@@ -989,117 +987,335 @@ def fetch_one(creds, urls, size, out_path, threads, print_urls, *,
             raise RuntimeError("remote file changed while downloading; cached chunks were retained")
         return locatedownload(creds, metadata["path"])
 
-    download_parallel(creds, urls, size, out_path, threads, backend=backend,
+    return download_parallel(creds, urls, size, out_path, threads, backend=backend,
                       chunk_size=chunk_size, source_id=identity, expected_md5=expected_md5,
                       refresh_urls=refresh if metadata and metadata.get("path") else None)
 
 
-def cmd_get(args) -> None:
-    creds = load_creds()
-    if not creds:
-        die(f"not logged in — run `pandirect.py login --phone <number>` first "
-            f"(credentials expected at {CRED_FILE})")
-    os.makedirs(args.outdir, exist_ok=True)
+# -------------------------------------------------------- discovery & selection
 
-    if args.path:  # file already in the user's own netdisk
-        urls = locatedownload(creds, args.path)
-        metadata = own_file_metadata(creds, args.path) if not args.print_urls else None
-        size = metadata["size"] if metadata else url_size(urls[0])
-        if size is None:
-            die("cannot determine download size")
-        name = args.path.rstrip("/").split("/")[-1]
-        out = unique_out(args.outdir, name or "file")
-        fetch_one(creds, urls, size, out, args.threads, args.print_urls,
-                  backend=args.backend, chunk_size=args.chunk_size * CHUNK, metadata=metadata)
-        if not args.print_urls:
-            print(f"saved: {out}")
-        return
+PAGE_SIZE = 100
 
-    if not args.url:
-        die("a share url is required (or use --path for your own netdisk files)")
-    share = resolve_share(args.url, args.pwd)
-    try:
-        if args.list:
-            if not share["files"]:
-                die("no files parsed from the share page")
-            print(f"{'DIR' if False else 'TYPE':<5}{'SIZE':>12}  FS_ID  NAME")
-            for f in share["files"]:
-                print(f"{'dir' if f['isdir'] else 'file':<5}{f['size']:>12,}  "
-                      f"{f['fs_id']}  {f['name']}")
+
+def list_directory(creds, share, directory):
+    """The share root has no dir. All other directories use their remote path."""
+    query = {"web": 1, "app_id": 250528, "clienttype": 0, "order": "name",
+             "desc": 0, "num": PAGE_SIZE, "page": 1}
+    if share:
+        if directory is None and share.get("root") is not None:
+            yield from share["root"]
             return
-        files = [f for f in share["files"] if not f["isdir"]]
-        if not files:
-            die("no downloadable files in this share (folder shares are not "
-                "supported yet — only individual files can be downloaded)")
-        if any(f["isdir"] for f in share["files"]):
-            print("note: folders in this share were skipped (folder downloads are not supported)", file=sys.stderr)
-        print(f"transferring {len(files)} file(s) into your netdisk ({args.dest})…", file=sys.stderr)
-        items = transfer(creds, share, [f["fs_id"] for f in files], args.dest)
-        by_from = {it["from_fs_id"]: it for it in items}
-        for f in files:
-            it = by_from.get(f["fs_id"])
-            if not it or not it.get("to"):
-                die(f"transfer result missing for {f['name']}")
-            urls = locatedownload(creds, it["to"])
-            metadata = own_file_metadata(creds, it["to"]) if not args.print_urls else None
-            size = metadata["size"] if metadata else (url_size(urls[0]) or f["size"])
-            if size is None:
-                die(f"cannot determine size for {f['name']}")
-            out = unique_out(args.outdir, f["name"])
-            fetch_one(creds, urls, size, out, args.threads, args.print_urls,
-                      backend=args.backend, chunk_size=args.chunk_size * CHUNK, metadata=metadata)
-            if not args.print_urls:
+        endpoint = "share/list"
+        query.update(shareid=share["shareid"], uk=share["uk"], root=int(directory is None))
+    else:
+        endpoint = "api/list"
+    if directory is not None:
+        query["dir"] = directory
+    headers = ["User-Agent: " + UA_BROWSER,
+               "Referer: " + (share["referer"] if share else "https://pan.baidu.com/"),
+               "Cookie: " + pan_cookie(creds, share["sekey"] if share else None)]
+    while True:
+        url = f"https://pan.baidu.com/{endpoint}?{urlencode(query)}"
+        data = jload(http(url, headers=headers))
+        if not isinstance(data, dict) or data.get("errno") != 0 or not isinstance(data.get("list"), list):
+            errno = data.get("errno") if isinstance(data, dict) else None
+            die(f"Could not list {directory or 'share root'} (errno={errno}). Check your link or session.")
+        entries = data["list"]
+        yield from entries
+        more = data.get("has_more", data.get("hasmore"))
+        has_next = bool(int(more)) if more is not None else len(entries) >= PAGE_SIZE
+        if not entries or not has_next:
+            return
+        query["page"] += 1
+
+
+def checked_name(name):
+    if (not isinstance(name, str) or name in ("", ".", "..") or
+            re.search(r'[\\/:\x00-\x1f\x7f]', name) or name.endswith((" ", ".")) or
+            (os.name == "nt" and (re.search(r'[<>"|?*]', name) or
+                                  re.match(r'(?i)^(con|prn|aux|nul|com\d|lpt\d)(\.|$)', name)))):
+        die(f"Unsupported local file name {name!r}")
+    return name
+
+
+def file_entry(raw, path):
+    return {"id": str(int(raw["fs_id"])), "path": path, "size": int(raw["size"])}
+
+
+def discover(creds, share, path):
+    """Keep relative display/output paths separate from the service's absolute paths."""
+    if not share and path != "/":
+        meta = own_file_metadata(creds, path, allow_dir=True)
+        if not int(meta.get("isdir", 0)):
+            return [file_entry(meta, checked_name(posixpath.basename(path)))], False
+    directories = [(path, "")]
+    files, seen = [], set()
+    folder = not share
+    while directories:
+        directory, prefix = directories.pop()
+        for raw in list_directory(creds, share, directory):
+            key = int(raw["fs_id"])
+            if key in seen:
+                die("Repeated file ID. The directory may have changed. Preview it again.")
+            seen.add(key)
+            name = checked_name(raw.get("server_filename") or posixpath.basename(raw["path"]))
+            relative = posixpath.join(prefix, name)
+            if int(raw["isdir"]):
+                folder = True
+                remote = raw.get("path") or posixpath.join(directory or "/", name)
+                directories.append((remote, relative))
+            else:
+                files.append(file_entry(raw, relative))
+    files.sort(key=lambda item: item["path"])
+    return files, folder or len(files) > 1
+
+
+def matches(path, patterns):
+    return any(fnmatchcase(path if "/" in pattern else posixpath.basename(path), pattern)
+               for pattern in patterns)
+
+
+def format_size(size):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{size} B"
+        size /= 1024
+
+
+def summary(files):
+    return {"count": len(files), "bytes": sum(f["size"] for f in files)}
+
+
+def show_files(files):
+    for index, item in enumerate(files, 1):
+        print(f"{index:>4}  {format_size(item['size']):>11}  {item['path']}  (ID {item['id']})")
+    print(f"{len(files)} file(s), {format_size(summary(files)['bytes'])}")
+
+
+def parse_numbers(text, count):
+    if text.lower() == "all":
+        return set(range(1, count + 1))
+    numbers = set()
+    for part in text.replace("，", ",").split(","):
+        match = re.fullmatch(r"(\d+)(?:\s*-\s*(\d+))?", part.strip())
+        if not match:
+            raise ValueError("Enter numbers or ranges such as 1,3-5.")
+        start, end = int(match[1]), int(match[2] or match[1])
+        if not 1 <= start <= end <= count:
+            raise ValueError(f"Use ascending ranges between 1 and {count}.")
+        numbers.update(range(start, end + 1))
+    return numbers
+
+
+SELECTION_PROMPTS = {
+    "en": {
+        "select": "Select numbers (1,3-5), type all, or press Enter to cancel: ",
+        "confirm": "Proceed to {action} {count} file(s) ({size})? [y/N] ",
+        "cancel": "Cancelled.", "transfer": "transfer to {dest} and ",
+        "urls": "print URLs for", "download": "download",
+    },
+    "zh": {
+        "select": "输入序号（如 1,3-5），all 全选，回车取消：",
+        "confirm": "确认{action} {count} 个文件（{size}）？[y/N] ",
+        "cancel": "已取消。", "transfer": "转存到 {dest} 并",
+        "urls": "获取下载链接", "download": "下载",
+        "invalid": "请选择列表中的序号或范围，如 1,3-5。",
+    },
+}
+
+
+def choose_files(args, files, needs_choice):
+    if not files:
+        die("No matching files.", 4, status="empty")
+    if args.select:
+        ids = {value.strip() for value in args.select.split(",")}
+        if not ids.issubset({item["id"] for item in files}):
+            die("Unknown file ID. Run --list again.", 2)
+        return [item for item in files if item["id"] in ids]
+    if args.all or not needs_choice:
+        return files
+    if not args.json:
+        show_files(files)
+    if args.non_interactive or not sys.stdin.isatty():
+        die("Confirm your selection with --select ID,ID or --all for every match.", 4,
+            status="selection_required", files=files, **summary(files))
+    prompts = SELECTION_PROMPTS[args.lang]
+    try:
+        while True:
+            text = input(prompts["select"]).strip()
+            if not text or text.lower() == "q":
+                die(prompts["cancel"], 4, status="cancelled")
+            try:
+                selected = parse_numbers(text, len(files))
+                break
+            except ValueError as exc:
+                print(prompts.get("invalid", str(exc)), file=sys.stderr)
+        chosen = [item for i, item in enumerate(files, 1) if i in selected]
+        action = prompts["urls" if args.print_urls else "download"]
+        if args.url:
+            action = prompts["transfer"].format(dest=args.dest) + action
+        size = format_size(summary(chosen)["bytes"])
+        question = prompts["confirm"].format(action=action, count=len(chosen), size=size)
+        if input(question).strip().lower() in ("y", "yes"):
+            return chosen
+    except EOFError:
+        pass
+    die(prompts["cancel"], 4, status="cancelled")
+
+
+def output_path(outdir, relative):
+    root = os.path.realpath(outdir)
+    parts = [checked_name(part) for part in relative.split("/")]
+    parent = os.path.realpath(os.path.join(root, *parts[:-1]))
+    if os.path.commonpath([root, parent]) != root:
+        die("Local subdirectory points outside the output directory.")
+    return unique_out(parent, parts[-1])
+
+
+def run_batch(args, creds, share, files, directory):
+    results = []
+    for index, item in enumerate(files, 1):
+        result = dict(item)
+        results.append(result)
+        print(f"[{index}/{len(files)}] {item['path']}", file=sys.stderr)
+        try:
+            out = output_path(args.outdir, item["path"]) if not args.print_urls else None
+            if share:
+                entries = transfer(creds, share, [int(item["id"])], args.dest)
+                dest = next((x for x in entries if str(x["from_fs_id"]) == item["id"]), None)
+                if not dest or not dest.get("to"):
+                    die("Transfer result missing. Check your netdisk before retrying.")
+                remote = dest["to"]
+                result["transferred_to"] = remote
+                print(f"Transferred to {remote}", file=sys.stderr)
+                expected_id = dest.get("to_fs_id")
+            else:
+                remote = posixpath.join(args.path, item["path"]) if directory else args.path
+                expected_id = item["id"]
+            meta = own_file_metadata(creds, remote)
+            if (expected_id and str(meta["fs_id"]) != str(expected_id)) or int(meta["size"]) != item["size"]:
+                die("File changed since preview. Run --list again.")
+            urls = locatedownload(creds, remote)
+            stats = fetch_one(creds, urls, item["size"], out, args.threads, args.print_urls,
+                              backend=args.backend, chunk_size=args.chunk_size * CHUNK, metadata=meta)
+            if args.print_urls:
+                result["status"] = "urls_printed"
+            else:
+                result.update(status="saved", output=out, stats=stats)
                 print(f"saved: {out}")
-    finally:
-        shutil.rmtree(share["tmp"], ignore_errors=True)
+        except (CliError, RuntimeError, ValueError, OSError, http_client.HTTPException) as exc:
+            result.update(status="failed", error=str(exc))
+            print(f"Failed: {item['path']} · {exc}", file=sys.stderr)
+    failed = sum(r["status"] == "failed" for r in results)
+    report = dict(results=results, failed=failed, **summary(files))
+    if failed:
+        die(f"{failed} of {len(files)} task(s) failed.", 5 if failed < len(files) else 1, **report)
+    print(f"Completed {len(files)} task(s).", file=sys.stderr)
+    return report
+
+
+def cmd_get(args):
+    if bool(args.path) == bool(args.url) or (args.path and not args.path.startswith("/")):
+        die("Provide a share URL or an absolute netdisk path with --path.", 2)
+    if (args.list and (args.select or args.all or args.print_urls)) or (args.json and args.print_urls):
+        die("Use --list alone for previews. --print-urls is incompatible with --json.", 2)
+    if args.select is not None and not args.select.strip():
+        die("--select requires file IDs.", 2)
+    if args.path:
+        args.path = posixpath.normpath(args.path)
+    creds = require_account()
+    if args.url or (args.backend == "curl" and not args.list):
+        need_curl()
+    with tempfile.TemporaryDirectory(prefix="pandirect-") as tmp:
+        share = resolve_share(args.url, args.pwd, tmp) if args.url else None
+        files, needs_choice = discover(creds, share, args.path)
+        files = [item for item in files
+                 if (not args.include or matches(item["path"], args.include))
+                 and not matches(item["path"], args.exclude)]
+        if args.list:
+            if not args.json:
+                show_files(files)
+            return dict(files=files, requires_selection=needs_choice, **summary(files))
+        with redirect_stdout(sys.stderr if args.print_urls else sys.stdout):
+            chosen = choose_files(args, files, needs_choice)
+        return run_batch(args, creds, share, chosen, directory=needs_choice and not share)
 
 
 # ------------------------------------------------------------------------ CLI
 
-def main() -> None:
-    p = argparse.ArgumentParser(prog="pandirect.py", description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
+class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
+    def error(self, message):
+        die(f"Invalid arguments: {message}", 2)
+
+
+def build_parser():
+    p = Parser(prog="pandirect.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--version", action="version", version=VERSION)
     sub = p.add_subparsers(dest="cmd", required=True)
+    login = sub.add_parser("login", help="Log in with SMS")
+    login.add_argument("--phone", required=True, help="Phone number linked to your Baidu account")
+    login.add_argument("--code", help="SMS verification code")
+    whoami = sub.add_parser("whoami", help="Check your session")
+    get = sub.add_parser("get", help="Preview or download files and folders")
+    for parser in (login, whoami, get):
+        parser.add_argument("--json", action="store_true", help="Run without prompts and write one JSON object to stdout")
+        parser.add_argument("--non-interactive", action="store_true", help="Never read terminal input")
+    get.add_argument("url", nargs="?", help="Baidu Netdisk share URL")
+    get.add_argument("-p", "--pwd", help="Share extract code")
+    get.add_argument("--path", help="Absolute path in your netdisk")
+    get.add_argument("-o", "--outdir", default=".", help="Local output directory (default current directory)")
+    get.add_argument("--dest", default="/", help="Transfer destination in your netdisk (default /)")
+    get.add_argument("--list", action="store_true", help="Preview files without transferring or downloading")
+    get.add_argument("--lang", choices=tuple(SELECTION_PROMPTS), default="en",
+                     help="Language for interactive selection prompts (default en)")
+    get.add_argument("--include", action="append", default=[], metavar="GLOB", help="Include matching files (repeatable)")
+    get.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="Exclude matching files (repeatable)")
+    selection = get.add_mutually_exclusive_group()
+    selection.add_argument("--select", metavar="ID,ID", help="Confirm comma-separated file IDs from --list")
+    selection.add_argument("--all", action="store_true", help="Confirm all matching files")
+    get.add_argument("--print-urls", action="store_true", help="Print download URLs only (shares still require transfer)")
+    get.add_argument("--threads", type=int, choices=range(1, 33), default=8, metavar="1..32",
+                     help="Connections per file (default 8)")
+    get.add_argument("--backend", choices=("http", "curl"), default="http", help="Use http by default or curl for proxy support")
+    get.add_argument("--chunk-size", type=int, choices=range(1, 65), default=1, metavar="MiB",
+                     help="Range size (default 1 MiB, keep unchanged for resume)")
+    return p
 
-    pl = sub.add_parser("login", help="SMS login with your own account")
-    pl.add_argument("--phone", help="phone number bound to the Baidu account")
-    pl.add_argument("--code", help="6-digit SMS code received after the first call")
 
-    sub.add_parser("whoami", help="show cached login status")
-
-    pg = sub.add_parser("get", help="transfer + download a share, or fetch an own file")
-    pg.add_argument("url", nargs="?", help="pan.baidu.com share url")
-    pg.add_argument("-p", "--pwd", help="share extract code (提取码), if any")
-    pg.add_argument("-o", "--outdir", default=".", help="output directory")
-    pg.add_argument("--path", help="absolute netdisk path of a file you own")
-    pg.add_argument("--dest", default="/", help="netdisk folder to transfer into")
-    pg.add_argument("--list", action="store_true", help="list share files and exit")
-    pg.add_argument("--print-urls", action="store_true",
-                    help="print download urls (for aria2/IDM) instead of downloading")
-    pg.add_argument("--threads", type=int, choices=range(1, 33), default=8, metavar="1..32",
-                    help="parallel range threads (default: 8)")
-    pg.add_argument("--backend", choices=("http", "curl"), default="http",
-                    help="HTTP reuses connections; curl supports configured proxies")
-    pg.add_argument("--chunk-size", type=int, choices=range(1, 65), default=1, metavar="MiB",
-                    help="range size in MiB (default: 1; changing it cannot reuse old chunks)")
-
-    args = p.parse_args()
-    if args.cmd == "login":
-        need_curl()
-        cmd_login(args)
-    elif args.cmd == "whoami":
-        cmd_whoami(args)
-    elif args.cmd == "get":
-        if not args.path or args.backend == "curl":
-            need_curl()
-        try:
-            cmd_get(args)
-        except (RuntimeError, ValueError, OSError) as e:
-            die(str(e))
-        except KeyboardInterrupt:
-            die("download interrupted; verified chunks have been retained for resume")
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    as_json = "--json" in argv
+    try:
+        args = build_parser().parse_args(argv)
+        args.non_interactive = args.non_interactive or args.json
+        with redirect_stdout(sys.stderr if args.json else sys.stdout):
+            if args.cmd == "login":
+                need_curl()
+                result = cmd_login(args)
+            elif args.cmd == "whoami":
+                result = cmd_whoami(args)
+            else:
+                result = cmd_get(args)
+        if args.json:
+            print(json.dumps({"ok": True, "code": 0, **result}, ensure_ascii=False))
+        return 0
+    except CliError as exc:
+        code, message, details = exc.code, exc.message, exc.details
+    except KeyboardInterrupt:
+        code, message, details = 130, "Interrupted. Verified chunks are available for resume.", {}
+    except (KeyError, TypeError, AttributeError, IndexError):
+        code, message, details = 1, "Unexpected netdisk response. Preview the files again.", {}
+    except (RuntimeError, ValueError, OSError, http_client.HTTPException) as exc:
+        code, message, details = 1, str(exc), {}
+    if as_json:
+        print(json.dumps({"ok": False, "code": code, "error": message, **details}, ensure_ascii=False))
+    else:
+        print(message if code == 4 else f"Error: {message}", file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
