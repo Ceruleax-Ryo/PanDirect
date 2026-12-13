@@ -23,7 +23,7 @@ class CliTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.out = Path(tmp.name) / 'output'
+        self.out = Path(tmp.name).resolve() / 'output'
         self.creds = self.replace(pd, 'load_creds', return_value={'uid': 1, 'bduss': 'TEST_ONLY'})
         self.replace(pd, 'need_curl')
         self.replace(pd, 'resolve_share', return_value={
