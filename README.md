@@ -1,53 +1,48 @@
 <h1 align="center">PanDirect</h1>
 
-<p align="center">An agent skill and CLI for downloading files from Baidu Netdisk.</p>
+<p align="center">Download files and folders from Baidu Netdisk without the desktop client.</p>
 
 <p align="center">
-  <strong><a href="https://github.com/Ceruleax-Ryo/PanDirect/releases/latest/download/pandirect-skill.zip">Download the skill</a></strong>
-  &nbsp;·&nbsp; <a href="https://github.com/Ceruleax-Ryo/PanDirect/releases/latest/download/pandirect-cli.zip">Download the CLI</a>
+  <a href="https://github.com/Ceruleax-Ryo/PanDirect/releases/latest/download/pandirect-cli.zip">Download CLI</a>
   &nbsp;·&nbsp; <a href="https://github.com/Ceruleax-Ryo/PanDirect/blob/main/docs/cli.md">CLI reference</a>
+  &nbsp;·&nbsp; <a href="#agent-skill">Agent skill</a>
+  &nbsp;·&nbsp; <a href="https://github.com/Ceruleax-Ryo/PanDirect/releases/latest">Releases</a>
 </p>
 
-## Ask your agent
+PanDirect is a single Python script. Preview a shared folder, select the files you need and resume interrupted downloads. You can also download files directly from your own netdisk.
 
-Give your agent a share link or a folder path. It can search nested folders, summarize the matches and ask which files to save.
+## Quick start
 
-> **You** · Find the PDFs in this share. Skip drafts and show me the sizes first.
->
-> **Agent** · I found two PDFs. `guide.pdf` is 2 MiB and `slides.pdf` is 16 MiB. Which would you like to download?
->
-> **You** · Just the guide, please. Save it in `downloads/`.
->
-> **Agent** · Saved `downloads/guide.pdf`. The file passed verification.
+Extract the CLI archive and open a terminal in the extracted directory. You’ll need Python 3.8+ and `curl` on your `PATH`. No third-party Python packages are required.
 
-Previewing a share leaves your netdisk unchanged. When you download a file, PanDirect reuses a matching copy in your account when possible. Otherwise, it saves a copy to your netdisk first.
-
-## Install the skill
-
-You need Python 3.8+ and `curl` on your `PATH`. No desktop client or third-party Python packages are required.
-
-1. Extract `pandirect-skill.zip` into your agent’s skills directory.
-2. Open a terminal in the extracted `pandirect/` folder and sign in with your own Baidu account.
-
-```sh
-python scripts/pandirect.py login --phone "<number>"
-```
-
-Enter the SMS code in your terminal. Keep it out of chat. You can now ask your agent to preview a share or browse a folder in your netdisk.
-
-## Use the CLI
-
-The CLI and skill share a saved login. Run these commands from the extracted CLI directory. Skip the first command if you are already signed in.
+Sign in with your own Baidu account and enter the SMS code when prompted.
 
 ```sh
 python pandirect.py login --phone "<number>"
+```
+
+Preview a share, then download your selection. Omit `-p` for open shares.
+
+```sh
 python pandirect.py get "<share-url>" -p "<code>" --list
 python pandirect.py get "<share-url>" -p "<code>" -o downloads/
 ```
 
-Omit `-p` for open shares. A single file downloads directly. For folders and multi-file shares, choose files at the prompt. If a download stops, rerun the same command to resume verified chunks.
+A single file downloads directly. For folders and multi-file shares, PanDirect asks which files to save. Previewing leaves your netdisk unchanged. Downloading a shared file creates a copy in your netdisk unless PanDirect can reuse an existing one.
 
-[Skill instructions](https://github.com/Ceruleax-Ryo/PanDirect/blob/main/skill/pandirect/SKILL.md) · [Releases and checksums](https://github.com/Ceruleax-Ryo/PanDirect/releases/latest)
+## Working with folders
+
+Filter a folder in your netdisk by filename. This example selects PDFs, skips names starting with `draft` and preserves relative paths.
+
+```sh
+python pandirect.py get --path "/Reports" --include "*.pdf" --exclude "draft*" -o downloads/
+```
+
+If a download stops, keep the adjacent `.pandirect/` directory and rerun the command for the unfinished files. PanDirect reuses verified chunks and checks each file before saving it.
+
+## Agent skill
+
+The optional [agent skill](https://github.com/Ceruleax-Ryo/PanDirect/releases/latest/download/pandirect-skill.zip) lets you ask an agent to preview a share, narrow the list and download the files you approve. Extract it into your agent’s skills directory. It uses the same script and saved login as the CLI.
 
 ---
 
