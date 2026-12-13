@@ -31,5 +31,7 @@ jobs:
         if: runner.os == 'Linux'
         with:
           name: pandirect
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
           if-no-files-found: error

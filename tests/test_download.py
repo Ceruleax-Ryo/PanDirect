@@ -120,7 +120,7 @@ class DownloadTests(unittest.TestCase):
         self.server.payload = b'A' * pd.CHUNK + DATA
         size = len(self.server.payload)
         node = f'http://127.0.0.1:{self.server.server_port}/ok'
-        share_page = {"shareid": 10, "share_uk": 20, "currentSekey": "fixture",
+        share_page = {"shareid": 10, "share_uk": 20, "currentSekey": "test%2Bfixture%3D",
                       "file_list": {"total": 1, "list": [
                           {"isdir": 1, "fs_id": 22, "path": "/folder"}]}}
         listing = {"errno": 0, "list": [
@@ -140,6 +140,7 @@ class DownloadTests(unittest.TestCase):
                             '-o', self.tmp.name, '--json'])
         self.assertEqual(code, 0, self.logs.getvalue())
         result = json.loads(self.logs.getvalue())['results'][0]
+        self.assertIn('sekey=test%2Bfixture%3D', api.call_args_list[1].args[0])
         self.assertIn('fsidlist=%5B23%5D', api.call_args_list[1].kwargs['post'])
         self.assertEqual(result['status'], 'saved')
         self.assertEqual(result['stats']['requests'], 2)
@@ -205,6 +206,48 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(stats['bytes_resumed'], BLOCK)
         self.assertEqual(stats['bytes_downloaded'], len(DATA) - BLOCK)
         self.assertEqual([r[1] for r in self.server.seen], [BLOCK, 2 * BLOCK])
+
+    def test_progress_appends_one_record_per_chunk_and_ignores_torn_tail(self):
+        cache = Path(str(self.out) + '.pandirect')
+        with patch.object(pd, '_write_json_atomic', wraps=pd._write_json_atomic) as checkpoint:
+            with self.assertRaisesRegex(RuntimeError, 'MD5'):
+                self.run_download(threads=3, expected_md5='0' * 32)
+            self.assertEqual(checkpoint.call_count, 1)
+        journal = cache / 'chunks.log'
+        records = journal.read_bytes().splitlines(keepends=True)
+        self.assertEqual(len(records), 3)
+        self.assertTrue(all(len(line) == 67 for line in records))
+        torn = int(records[-1].split(b':')[0])
+        journal.write_bytes(b''.join(records)[:-1])
+        self.server.seen = []
+        self.run_download()
+        self.assertEqual([r[1] for r in self.server.seen], [torn * BLOCK])
+        self.assertEqual(self.out.read_bytes(), DATA)
+
+    def test_resume_legacy_snapshot_and_checkpoint_after_second_failure(self):
+        cache = Path(str(self.out) + '.pandirect')
+        cache.mkdir()
+        first = DATA[:BLOCK]
+        (cache / 'c_0').write_bytes(first)
+        legacy = dict(version=1, identity=hashlib.sha256(b'fixture-v1').hexdigest(),
+                      total=len(DATA), chunk_size=BLOCK, completed={'0': hashlib.sha256(first).hexdigest()})
+        (cache / 'progress.json').write_text(json.dumps(legacy), encoding='utf-8')
+        with self.assertRaisesRegex(RuntimeError, 'MD5'):
+            self.run_download(expected_md5='0' * 32)
+        self.assertEqual([r[1] for r in self.server.seen], [BLOCK, 2 * BLOCK])
+        self.server.seen = []
+        with self.assertRaisesRegex(RuntimeError, 'MD5'):
+            self.run_download(expected_md5='0' * 32)
+        self.assertEqual((cache / 'chunks.log').read_bytes(), b'')
+        self.assertEqual(self.run_download()['bytes_resumed'], len(DATA))
+        self.assertEqual(self.server.seen, [])
+
+    def test_orphan_journal_does_not_authorize_resume(self):
+        with self.assertRaises(RuntimeError):
+            self.run_download('/fail-later')
+        (Path(str(self.out) + '.pandirect') / 'progress.json').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'missing resume metadata'):
+            self.run_download(source_id='other')
 
     def test_changed_identity_cannot_reuse_cache(self):
         with self.assertRaises(RuntimeError):
@@ -317,15 +360,45 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(stats['url_refreshes'], 1)
         self.assertEqual(stats['requests'], 6)
 
+    def test_refresh_budget_resets_only_after_progress(self):
+        fetch = pd.HTTPRangeClient.fetch
+        seen = set()
+
+        def expire_once(client, url, start, *args):
+            if start not in seen:
+                seen.add(start)
+                raise pd.RangeHTTPError(403)
+            return fetch(client, url, start, *args)
+
+        with patch.object(pd.HTTPRangeClient, 'fetch', expire_once):
+            stats = self.run_download(max_attempts=2, refresh_urls=lambda: [
+                f'http://127.0.0.1:{self.server.server_port}/ok'])
+        self.assertEqual(stats['url_refreshes'], 3)
+        self.assertEqual(self.out.read_bytes(), DATA)
+
     def test_url_refresh_is_bounded(self):
         calls = []
         def refresh():
             calls.append(True)
             return [f'http://127.0.0.1:{self.server.server_port}/expired']
         with self.assertRaisesRegex(RuntimeError, 'HTTP 206'):
-            self.run_download('/expired', max_attempts=3, refresh_urls=refresh)
+            self.run_download('/expired', max_attempts=4, refresh_urls=refresh)
         self.assertEqual(len(calls), 2)
         self.assertFalse(self.out.exists())
+
+    def test_metadata_poll_is_limited_to_empty_post_transfer_results(self):
+        empty = b'{"errno":0,"info":[]}'
+        ready = b'{"errno":0,"info":[{"size":3,"fs_id":5}]}'
+        creds = {'bduss': 'TEST_ONLY'}
+        with patch.object(pd, 'http', side_effect=[empty, empty, ready]) as api, patch.object(pd.time, 'sleep') as sleep:
+            self.assertEqual(pd.own_file_metadata(creds, '/new', after_transfer=True)['fs_id'], 5)
+            self.assertEqual(api.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+        for response, transferred, calls in [(empty, False, 1), (empty, True, 3), (b'{"errno":12}', True, 1)]:
+            with patch.object(pd, 'http', return_value=response) as api, patch.object(pd.time, 'sleep'):
+                with self.assertRaises(pd.CliError):
+                    pd.own_file_metadata(creds, '/new', after_transfer=transferred)
+                self.assertEqual(api.call_count, calls)
 
     def test_refresh_cannot_mix_changed_remote_file(self):
         meta = {'fs_id': 1, 'path': '/file', 'size': len(DATA), 'server_mtime': 1, 'md5': 'a' * 32}
@@ -360,39 +433,41 @@ class CredentialHygieneTests(unittest.TestCase):
     def tearDown(self):
         pd.CONFIG_DIR, pd.CRED_FILE = self.old_config, self.old_cred
 
-    def fake_session(self, jar, bduss='BDUSS_VALUE'):
-        cookie = (f'Set-Cookie: BDUSS={bduss}; domain=.baidu.com; httponly\r\n'
-                  if bduss else '')
-        class FakeSession:
-            def __init__(self):
-                self.jar = jar
-            def req(self, args, timeout=30, headers=None, capture=None):
-                Path(capture).write_text(
-                    'HTTP/1.1 200 OK\r\n' + cookie +
-                    'Set-Cookie: STOKEN=STOKEN_VALUE; domain=.baidu.com\r\n',
-                    encoding='utf-8')
-        return FakeSession()
-
-    def test_submit_sms_success_removes_capture_and_jar(self):
+    def test_login_submits_code_on_stdin_and_does_not_store_response(self):
         jar = Path(self.tmp.name) / 'login.jar'
-        jar.write_text('#HttpOnly_.passport.baidu.com\tTRUE\t/\tTRUE\t0\tBDUSS\tX\n',
-                       encoding='utf-8')
-        bduss, stoken = pd.submit_sms(self.fake_session(str(jar)), '13800138000',
-                                     '123456', 'token', 'GID')
-        self.assertEqual((bduss, stoken), ('BDUSS_VALUE', 'STOKEN_VALUE'))
-        self.assertFalse((Path(self.tmp.name) / 'login_hdr.txt').exists())
+        jar.touch()
+        with patch.object(pd.subprocess, 'run') as run:
+            run.return_value.stdout = b'Set-Cookie: BDUSS=X; secure\r\nSet-Cookie: STOKEN=Y; secure\r\n'
+            result = pd.submit_sms(pd.Session(str(jar)), '123', '654321', 'fixture', 'GID')
+        self.assertEqual(result, ('X', 'Y'))
+        cmd = run.call_args.args[0]
+        self.assertNotIn('654321', ' '.join(cmd))
+        self.assertIn(b'password=654321', run.call_args.kwargs['input'])
+        self.assertEqual(cmd[cmd.index('-D') + 1], '-')
+        self.assertNotIn('-c', cmd)
         self.assertFalse(jar.exists())
 
-    def test_submit_sms_rejected_code_removes_capture_keeps_jar(self):
+    def test_rejected_code_keeps_original_jar(self):
         jar = Path(self.tmp.name) / 'login.jar'
-        jar.write_text('#HttpOnly_.passport.baidu.com\tTRUE\t/\tTRUE\t0\tBDUSS\tX\n',
-                       encoding='utf-8')
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit):
-                pd.submit_sms(self.fake_session(str(jar), bduss=None), '13800138000',
-                              '000000', 'token', 'GID')
-        self.assertFalse((Path(self.tmp.name) / 'login_hdr.txt').exists())
-        self.assertTrue(jar.exists())  # survives for a retry with the correct code
+        jar.touch()
+        with patch.object(pd.subprocess, 'run') as run, self.assertRaises(pd.CliError):
+            run.return_value.stdout = b'HTTP/1.1 200 OK\r\n'
+            pd.submit_sms(pd.Session(str(jar)), '123', '000000', 'fixture', 'GID')
+        self.assertTrue(jar.exists())
+
+    def test_login_from_stdin(self):
+        pending = Path(self.tmp.name) / 'pending.json'
+        pending.write_text(json.dumps(dict(phone='123', ts=pd.time.time(), token='test', gid='test')))
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(pd, 'PENDING_FILE', str(pending)))
+            stack.enter_context(patch.object(pd.sys, 'stdin', io.StringIO('654321\n')))
+            stack.enter_context(patch.object(pd, 'need_curl'))
+            stack.enter_context(patch.object(pd, 'get_uid', return_value=1))
+            submit = stack.enter_context(patch.object(pd, 'submit_sms', return_value=('X', 'Y')))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            self.assertEqual(pd.main(['login', '--phone', '123', '--code', '-']), 0)
+            self.assertEqual(submit.call_args.args[2], '654321')
+        self.assertFalse(pending.exists())
 
     def test_save_creds_writes_private_file(self):
         pd.save_creds({'bduss': 'X', 'uid': 1})

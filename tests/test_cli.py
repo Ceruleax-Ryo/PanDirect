@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -116,6 +117,57 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0, self.stderr)
         self.assertEqual(self.transfer.call_args.args[2], [LARGE_ID])
         self.assertEqual(Path(self.fetch.call_args.args[3]), self.out / 'docs' / 'book.pdf')
+
+    def test_existing_copy_uses_content_id_and_skips_transfer(self):
+        content = 'a' * 9 + 't' + 'b' * 22
+        self.root = [dict(entry(12, '/cover.png'), md5=content)]
+        remote = dict(entry(88, '/我的资源/cover.png'), md5=content)
+        with patch.object(pd, 'file_metas', return_value={'errno': 12, 'info': [{'errno': -9}, remote]}):
+            result = self.report(0, 'get', SHARE, '-o', str(self.out))['results'][0]
+        self.assertEqual(result['reused_from'], remote['path'])
+        self.assertNotIn('transferred_to', result)
+        self.transfer.assert_not_called()
+        self.assertEqual(self.locate.call_args.args[1], remote['path'])
+
+    def test_resume_prefers_exact_numbered_copy(self):
+        original = dict(entry(55, '/dest/cover.png'), md5='a' * 32)
+        numbered = dict(entry(56, '/dest/cover(1).png'), md5=original['md5'])
+        self.root = [dict(entry(12, '/cover.png'), md5=original['md5'])]
+        cache = self.out / 'cover.png.pandirect'
+        cache.mkdir(parents=True)
+        identity = hashlib.sha256(pd.file_identity(self.creds.return_value, numbered).encode()).hexdigest()
+        (cache / 'progress.json').write_text(json.dumps({'identity': identity}))
+        self.meta.return_value = numbered
+        self.http.side_effect = [json.dumps({'errno': 0, 'list': entries}).encode() for entries in
+                                 [self.root, [original, numbered]]]
+        with patch.object(pd, 'file_metas', return_value={'errno': 0, 'info': [original]}):
+            result = self.report(0, 'get', SHARE, '--dest', '/dest', '-o', str(self.out))['results'][0]
+        self.assertEqual(result['reused_from'], numbered['path'])
+        self.assertEqual(Path(result['output']), self.out / 'cover.png')
+        self.transfer.assert_not_called()
+
+    def test_lookup_errors_do_not_create_copies(self):
+        self.root = [dict(entry(12, '/cover.png'), md5='a' * 32)]
+        for data in ({'errno': 12}, {'errno': 0, 'info': [{}, {}]}, {'errno': 12, 'info': [{'errno': -9}]}):
+            with patch.object(pd, 'file_metas', return_value=data):
+                self.report(1, 'get', SHARE, '-o', str(self.out))
+        self.transfer.assert_not_called()
+
+    def test_cache_mismatch_does_not_retransfer(self):
+        self.root = [dict(entry(12, '/cover.png'), md5='a' * 32)]
+        cache = self.out / 'cover.png.pandirect'
+        cache.mkdir(parents=True)
+        (cache / 'progress.json').write_text(json.dumps({'identity': 'stale'}))
+        with patch.object(pd, 'file_metas', return_value={'errno': 12, 'info': [{'errno': -9}]}):
+            self.report(1, 'get', SHARE, '--dest', '/dest', '-o', str(self.out))
+        self.transfer.assert_not_called()
+
+    def test_name_and_size_alone_are_insufficient_for_reuse(self):
+        original = dict(entry(55, '/dest/cover.png'), md5='b' * 32)
+        item = dict(pd.file_entry(original, 'cover.png'), content_id='a' * 32)
+        with patch.object(pd, 'file_metas', return_value={'errno': 0, 'info': [original]}), \
+                patch.object(pd, 'list_directory', return_value=[original]):
+            self.assertIsNone(pd.existing_copy(self.creds.return_value, item, '/dest', None))
 
     def test_selection_uses_id_and_rechecks_file(self):
         self.transfer.return_value = [{'from_fs_id': 12, 'to': '/cover.png', 'to_fs_id': 42}]

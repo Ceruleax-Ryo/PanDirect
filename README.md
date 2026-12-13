@@ -2,7 +2,7 @@
 
 Download files and folders from Baidu Netdisk with a single Python script. Pick the files you want, track progress and resume interrupted downloads. No desktop client or third-party Python packages required.
 
-PanDirect uses your own account. **Shared files are copied into your netdisk before download.** Account speed and transfer limits still apply.
+PanDirect uses your own account. Shared downloads reuse a matching file in your netdisk when possible. Otherwise, **a copy is saved to your netdisk**. Account speed and transfer limits still apply.
 
 ## Quick start
 
@@ -15,7 +15,7 @@ python pandirect.py get "https://pan.baidu.com/s/<share-id>" -p <code> -o downlo
 python pandirect.py get --path "/Reports/summary.pdf" -o downloads/
 ```
 
-Enter the SMS code when prompted or repeat `login` with `--code <code>`. Omit `-p` for shares without an extract code.
+Enter the SMS code when prompted. For automation, repeat `login` with `--code -` to read one line from stdin. Passing a code directly as an argument can expose it in shell history and process listings. Omit `-p` for shares without an extract code.
 
 ## Choose files
 
@@ -61,7 +61,7 @@ If `requires_selection` is true, ask the user to choose from `files`. Keep IDs a
 
 ## Resume and configuration
 
-Keep `<filename>.pandirect/` next to the output file. Resume with the same remote file, local path and `--chunk-size` (default 1 MiB). For a failed share download, use `--path` with the reported `transferred_to` path to avoid another transfer. Existing files are preserved. Downloads are checked for size, available MD5 and applicable ZIP integrity.
+Keep `<filename>.pandirect/` next to the output file. Resume with the same remote file, local path and `--chunk-size` (default 1 MiB). For shares, rerun the original command to keep the local filename. PanDirect checks the destination and, for the default destination, the service’s resources folder. Reuse requires matching size and remote content ID. A partial download also requires the same remote file identity. If this check fails, use `--path` with the reported `transferred_to` or `reused_from` path. Existing files are preserved. The adjacent `.pandirect.lock` file can remain after exit without an active lock. Downloads are checked for size, available MD5 and applicable ZIP integrity.
 
 The default HTTP backend reuses connections with `--threads 8`. Choose `--backend curl` for proxy support. Run `python pandirect.py get --help` for all options. In Windows Git Bash, prefix commands using `--path` with `MSYS_NO_PATHCONV=1`.
 
@@ -74,7 +74,7 @@ python -m unittest discover -s tests -v
 python tools/build.py
 ```
 
-The build packages the same `pandirect.py` in `dist/pandirect-cli.zip` and `dist/pandirect-skill.zip`. To install the agent skill, extract the latter into your agent's skills directory. Tests and developer tools stay out of both packages.
+The build writes `dist/SHA256SUMS.txt` and packages the same `pandirect.py` in `dist/pandirect-cli.zip` and `dist/pandirect-skill.zip`. To install the agent skill, extract the latter into your agent's skills directory. Tests and developer tools stay out of both packages.
 
 For an optional, bounded download benchmark, see `python tools/benchmark.py --help`.
 

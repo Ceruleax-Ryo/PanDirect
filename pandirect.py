@@ -26,11 +26,11 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-from urllib.parse import quote, urlencode, urljoin, urlsplit
+from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen, getproxies, proxy_bypass
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 UA_BROWSER = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
@@ -89,18 +89,20 @@ class Session:
     def __init__(self, jar: str):
         self.jar = jar
 
-    def req(self, args, timeout: int = 30, headers=None, capture=None) -> bytes:
+    def req(self, args, timeout: int = 30, headers=None, login_body=None) -> bytes:
         cmd = [CURL, "-s", "-L", "--max-time", str(timeout),
-               "-A", UA_BROWSER, "-b", self.jar, "-c", self.jar]
+               "-A", UA_BROWSER, "-b", self.jar]
+        if login_body is None:
+            cmd += ["-c", self.jar]
+        else:
+            # Final login request: keep the code off argv and response cookies off disk.
+            cmd += ["--data-binary", "@-", "-D", "-", "-o", os.devnull]
         for h in headers or []:
             cmd += ["-H", h]
-        if capture:
-            cmd += ["-D", capture]
-        cmd += list(args)
-        return subprocess.run(cmd, capture_output=True).stdout
+        return subprocess.run(cmd + list(args), input=login_body, capture_output=True).stdout
 
 
-def http(url: str, headers=None, post=None, capture=None, timeout: int = 30) -> bytes:
+def http(url: str, headers=None, post=None, timeout: int = 30) -> bytes:
     """Stateless API request using Python's TLS stack and configured proxies."""
     hs = dict(h.split(":", 1) for h in (headers or []))
     hs = {k: v.strip() for k, v in hs.items()}
@@ -114,9 +116,6 @@ def http(url: str, headers=None, post=None, capture=None, timeout: int = 30) -> 
     except (URLError, OSError):
         die("Connection failed. Check the network, proxy and TLS settings.")
     with response:
-        if capture:
-            with open(capture, "w", encoding="utf-8") as f:
-                f.write(str(response.headers))
         return response.read()
 
 
@@ -181,9 +180,9 @@ def get_token(s: Session, gid: str) -> str:
 
 
 def fresh_login_session() -> Session:
-    os.makedirs(CONFIG_DIR, exist_ok=True)
-    if os.path.exists(LOGIN_JAR):
-        os.remove(LOGIN_JAR)
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    with private_file(LOGIN_JAR):
+        pass
     s = Session(LOGIN_JAR)
     s.req(["-o", os.devnull, "https://www.baidu.com/"])  # seed a fresh BAIDUID
     return s
@@ -223,30 +222,14 @@ def submit_sms(s: Session, phone: str, code: str, tok: str, gid: str):
         ("bdint_sync_cookie", ""), ("staticpage", STATICPAGE), ("charset", "utf-8"),
     ]
     body = "&".join(f"{k}={v}" for k, v in fields)
-    hdrf = os.path.join(CONFIG_DIR, "login_hdr.txt")
-    s.req(["-X", "POST", "--data", body, "https://passport.baidu.com/v2/api/?login"],
-          headers=["Content-Type: application/x-www-form-urlencoded",
-                   "Referer: https://passport.baidu.com/v2/?login&tpl=netdisk"],
-          capture=hdrf)
-    try:
-        with open(hdrf, encoding="utf-8", errors="replace") as f:
-            headers = f.read()
-        m = re.search(r"BDUSS=([^;\s\r\n]+)", headers)
-        if not m:
-            die("Invalid or expired SMS code. Check the code and try again.")
-        st = re.search(r"STOKEN=([^;\s\r\n]+)", headers)
-        bduss, stoken = m.group(1), (st.group(1) if st else "")
-    finally:
-        # The captured response headers carry Set-Cookie credentials; remove
-        # them on every path, including the rejected-code exit above.
-        try:
-            os.remove(hdrf)
-        except OSError:
-            pass
-    # Success: the login jar now holds BDUSS as well, so drop it and keep
-    # credentials.json as the only persisted copy. A rejected code raises
-    # before this point, leaving the jar in place for an immediate retry
-    # with the correct code within the SMS window.
+    headers = s.req(["https://passport.baidu.com/v2/api/?login"], login_body=body.encode(),
+                    headers=["Content-Type: application/x-www-form-urlencoded",
+                             "Referer: https://passport.baidu.com/v2/?login&tpl=netdisk"]).decode("latin1")
+    m = re.search(r"BDUSS=([^;\s]+)", headers)
+    if not m:
+        die("Invalid or expired SMS code. Check the code and try again.")
+    st = re.search(r"STOKEN=([^;\s]+)", headers)
+    bduss, stoken = m.group(1), (st.group(1) if st else "")
     try:
         os.remove(s.jar)
     except OSError:
@@ -280,21 +263,24 @@ def load_creds():
         return None
 
 
-def save_creds(creds: dict) -> None:
-    """Persist credentials owner-only (0o600), including on overwrite."""
-    fd = os.open(CRED_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def private_file(path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        # The O_CREAT mode is ignored when the file already exists, so re-tighten
-        # files written permissively by earlier versions.
-        os.fchmod(fd, 0o600)
-    except (AttributeError, OSError):
-        pass  # Windows: the OS enforces per-user access to the profile dir
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def save_creds(creds: dict) -> None:
+    with private_file(CRED_FILE) as f:
         json.dump(creds, f)
 
 
 def cmd_login(args):
-    os.makedirs(CONFIG_DIR, exist_ok=True)
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
     phone = (args.phone or "").strip()
     if not phone:
         die("Use --phone with the number linked to your account.", 2)
@@ -316,7 +302,10 @@ def cmd_login(args):
             die("Run login --phone first to request a code.", 3)
         if p.get("phone") != phone or time.time() - p.get("ts", 0) > 600:
             die("Phone mismatch or expired SMS code. Start login again.", 3)
-        return finish(Session(LOGIN_JAR), args.code.strip(), p["token"], p["gid"])
+        code = sys.stdin.readline() if args.code == "-" else args.code
+        if not code.strip():
+            die("Missing verification code on stdin.", 2)
+        return finish(Session(LOGIN_JAR), code.strip(), p["token"], p["gid"])
 
     # send a fresh code unless one was sent moments ago
     try:
@@ -331,7 +320,7 @@ def cmd_login(args):
     s = fresh_login_session()
     gid = new_gid()
     tok = send_sms(s, phone, gid)
-    with open(PENDING_FILE, "w", encoding="utf-8") as f:
+    with private_file(PENDING_FILE) as f:
         json.dump({"phone": phone, "token": tok, "gid": gid, "ts": time.time()}, f)
 
     if not args.non_interactive and sys.stdin.isatty():
@@ -445,7 +434,7 @@ def pan_cookie(creds: dict, sekey: str = None) -> str:
 
 def transfer(creds: dict, share: dict, fs_ids, dest: str = "/"):
     q = urlencode({"ondup": "newcopy", "async": "1", "shareid": share["shareid"],
-                   "from": share["uk"], "sekey": share["sekey"],
+                   "from": share["uk"], "sekey": unquote(share["sekey"]),
                    "channel": "chunlei", "web": "1", "app_id": "250528",
                    "bdstoken": "", "clienttype": "0"})
     body = ("fsidlist=" + quote("[" + ",".join(str(i) for i in fs_ids) + "]")
@@ -454,8 +443,10 @@ def transfer(creds: dict, share: dict, fs_ids, dest: str = "/"):
                    headers=["User-Agent: " + UA_BROWSER,
                             "Cookie: " + pan_cookie(creds, share["sekey"]),
                             "Referer: https://pan.baidu.com/"]))
-    if not d or d.get("errno") != 0:
-        die("Transfer failed. Check the destination, free space and transfer quota.")
+    if not isinstance(d, dict) or not isinstance(d.get("errno"), int):
+        die("Unexpected transfer response. Check your netdisk before retrying.")
+    if d["errno"] != 0:
+        die(f"Transfer failed (errno={d['errno']}). Check your netdisk before retrying.")
     items = d.get("extra", {}).get("list", [])
     return [{"from_fs_id": it.get("from_fs_id"), "to": it.get("to"),
              "to_fs_id": it.get("to_fs_id")} for it in items]
@@ -734,13 +725,14 @@ def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int
     identity = hashlib.sha256((source_id or json.dumps(urls)).encode()).hexdigest()
     spec = {"version": 1, "identity": identity, "total": total, "chunk_size": chunk_size}
     manifest_path = os.path.join(cache, "progress.json")
+    journal_path = os.path.join(cache, "chunks.log")
     n = (total + chunk_size - 1) // chunk_size
     started = time.monotonic()
     stats = {"backend": backend, "threads": threads, "chunk_size": chunk_size,
              "bytes_downloaded": 0, "bytes_received": 0, "bytes_resumed": 0, "retries": 0,
              "requests": 0, "connections": 0, "chunks": n, "url_refreshes": 0}
     url_lock = threading.Lock()
-    url_state = {"urls": list(urls), "generation": 0}
+    url_state = {"urls": list(urls), "generation": 0, "unproductive": 0}
 
     def refresh_if_stale(generation):
         if refresh_urls is None:
@@ -749,13 +741,15 @@ def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int
         with url_lock:
             if generation != url_state["generation"]:
                 return True
-            if stats["url_refreshes"] >= 2:
+            # Limit consecutive refreshes without a successful chunk, even on long downloads.
+            if url_state["unproductive"] >= 2:
                 return False
             fresh = list(refresh_urls())
             if not fresh:
                 raise RuntimeError("download URL refresh returned no nodes")
             url_state["urls"] = fresh
             url_state["generation"] += 1
+            url_state["unproductive"] += 1
             stats["url_refreshes"] += 1
             return True
     with DownloadLock(out_path + ".pandirect.lock"):
@@ -773,7 +767,15 @@ def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int
                 raise RuntimeError("resume metadata is damaged; use another output path")
             if any(manifest.get(k) != v for k, v in spec.items()):
                 raise RuntimeError("resume data belongs to another file or chunk size; use another output path")
-        _write_json_atomic(manifest_path, manifest)
+            # Replay only against a matching snapshot. A torn last record is not committed.
+            if os.path.exists(journal_path):
+                with open(journal_path, "rb") as journal:
+                    for line in journal:
+                        record = re.fullmatch(rb"([0-9]{1,20}):([0-9a-f]{64})\n", line)
+                        if record and int(record[1]) < n:
+                            manifest["completed"][record[1].decode()] = record[2].decode()
+        elif os.path.exists(journal_path):
+            raise RuntimeError("missing resume metadata; use another output path")
         pending = []
         for i in range(n):
             path = os.path.join(cache, f"c_{i}")
@@ -786,6 +788,7 @@ def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int
                     os.remove(path)
                 manifest["completed"].pop(str(i), None)
                 pending.append(i)
+        # Checkpoint once per start, before truncating the replayed journal.
         _write_json_atomic(manifest_path, manifest)
         print(f"Downloading {format_size(total)} with {threads} threads ({backend}), resumed {format_size(stats['bytes_resumed'])}")
         tasks, lock, stop = iter(pending), threading.Lock(), threading.Event()
@@ -845,7 +848,8 @@ def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int
                             complete = os.path.getsize(path) == want
                         except (RangeError, OSError, http_client.HTTPException) as e:
                             last_error = str(e) if isinstance(e, RangeError) else type(e).__name__
-                            if isinstance(e, RangeHTTPError) and e.status in (401, 403, 404, 410):
+                            if (attempt + 1 < max_attempts and isinstance(e, RangeHTTPError)
+                                    and e.status in (401, 403, 404, 410)):
                                 refreshed = refresh_if_stale(generation)
                                 if refreshed:
                                     client.close()
@@ -869,10 +873,13 @@ def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int
                         stop.set()
                         return
                     digest = _file_hash(path)
+                    with url_lock:
+                        if generation == url_state["generation"]:
+                            url_state["unproductive"] = 0
                     with lock:
-                        manifest["completed"][str(i)] = digest
+                        journal.write(f"{i}:{digest}\n".encode("ascii"))
+                        journal.flush()
                         stats["bytes_downloaded"] += want
-                        _write_json_atomic(manifest_path, manifest)
                         active.pop(path)
             finally:
                 client.close()
@@ -880,7 +887,7 @@ def download_parallel(creds: dict, urls, total: int, out_path: str, threads: int
                     stats["requests"] += client.requests
                     stats["connections"] += client.connections
 
-        with ThreadPoolExecutor(max_workers=threads) as executor:
+        with open(journal_path, "wb") as journal, ThreadPoolExecutor(max_workers=threads) as executor:
             futures = {executor.submit(worker, i) for i in range(min(threads, len(pending)))}
             try:
                 last_print = time.monotonic()
@@ -945,12 +952,22 @@ def unique_out(outdir: str, name: str) -> str:
     return p
 
 
-def own_file_metadata(creds, path, *, allow_dir=False):
-    query = urlencode({"target": json.dumps([path], ensure_ascii=False), "dlink": 0,
+def file_metas(creds, paths):
+    query = urlencode({"target": json.dumps(paths, ensure_ascii=False), "dlink": 0,
                        "web": 1, "app_id": 250528, "clienttype": 0})
-    data = jload(http("https://pan.baidu.com/api/filemetas?" + query,
+    return jload(http("https://pan.baidu.com/api/filemetas?" + query,
                       headers=["Cookie: " + pan_cookie(creds), "User-Agent: " + UA_BROWSER]))
-    items = (data or {}).get("info") or []
+
+
+def own_file_metadata(creds, path, *, allow_dir=False, after_transfer=False):
+    # A new transfer may not be visible yet. Never repeat the transfer itself.
+    for delay in ((0, 0.5, 1.0) if after_transfer else (0,)):
+        if delay:
+            time.sleep(delay)
+        data = file_metas(creds, [path])
+        items = (data or {}).get("info") or []
+        if not data or data.get("errno") != 0 or data.get("info") != []:
+            break
     if not data or data.get("errno") != 0 or len(items) != 1 or items[0].get("errno", 0):
         die("Could not read file metadata. Check your netdisk path and session.")
     meta = items[0]
@@ -1065,7 +1082,10 @@ def discover(creds, share, path):
                 remote = raw.get("path") or posixpath.join(directory or "/", name)
                 directories.append((remote, relative))
             else:
-                files.append(file_entry(raw, relative))
+                item = file_entry(raw, relative)
+                if share and re.fullmatch(r"[0-9a-zA-Z]{32}", raw.get("md5") or ""):
+                    item["content_id"] = raw["md5"]
+                files.append(item)
     files.sort(key=lambda item: item["path"])
     return files, folder or len(files) > 1
 
@@ -1172,6 +1192,66 @@ def output_path(outdir, relative):
     return unique_out(parent, parts[-1])
 
 
+def existing_copy(creds, item, dest, out):
+    """Reuse verified content, preferring the exact remote identity of a partial download."""
+    snapshot = out and os.path.join(out + ".pandirect", "progress.json")
+    identity = None
+    if snapshot and os.path.isdir(os.path.dirname(snapshot)):
+        try:
+            with open(snapshot, encoding="utf-8") as f:
+                identity = json.load(f)["identity"]
+            if not isinstance(identity, str) or not identity:
+                raise ValueError
+        except (OSError, ValueError, KeyError, TypeError):
+            die("Could not verify partial download metadata. No transfer attempted.")
+    if not item.get("content_id"):
+        if identity:
+            die("Cannot verify the share against the partial download. Resume with --path.")
+        return None
+
+    def matches_copy(meta):
+        if (not meta.get("fs_id") or int(meta.get("isdir", 0)) or
+                int(meta.get("size", -1)) != item["size"] or
+                meta.get("md5") != item["content_id"]):
+            return False
+        return not identity or hashlib.sha256(file_identity(creds, meta).encode()).hexdigest() == identity
+
+    name = posixpath.basename(item["path"])
+    # The service may redirect transfers to its default resources folder.
+    dest = posixpath.normpath(dest)
+    folders = [dest, "/我的资源"] if dest == "/" else [dest]
+    paths = [posixpath.join(folder, name) for folder in folders]
+    data = file_metas(creds, paths)
+    rows = (data or {}).get("info") or []
+    if (not data or data.get("errno") not in (0, 12) or len(rows) != len(paths)
+            or any(row.get("errno", 0) not in (0, -9) for row in rows)):
+        die("Could not check existing copies. No transfer attempted.")
+    found = [row for row in rows if not row.get("errno")]
+    if (len({row.get("path") for row in found}) != len(found) or
+            any(row.get("path") not in paths or not row.get("fs_id") or row.get("size") is None
+                for row in found)):
+        die("Could not check existing copies. No transfer attempted.")
+    for row in found:
+        if matches_copy(row):
+            return row
+
+    # A previous transfer may have been renamed after a collision.
+    stem, ext = posixpath.splitext(name)
+    numbered = re.compile(re.escape(stem) + r" ?\([0-9]+\)" + re.escape(ext))
+    for row in found:
+        folder = posixpath.dirname(row["path"])
+        for candidate in list_directory(creds, None, folder):
+            path = candidate["path"]
+            if (posixpath.dirname(path) == folder and numbered.fullmatch(posixpath.basename(path))
+                    and candidate.get("md5") == item["content_id"]):
+                meta = own_file_metadata(creds, path)
+                if matches_copy(meta):
+                    return meta
+    if identity:
+        die("No matching remote copy for this partial download. Resume with --path.")
+    return None
+
+
 def run_batch(args, creds, share, files, directory):
     results = []
     for index, item in enumerate(files, 1):
@@ -1180,7 +1260,13 @@ def run_batch(args, creds, share, files, directory):
         print(f"[{index}/{len(files)}] {item['path']}", file=sys.stderr)
         try:
             out = output_path(args.outdir, item["path"]) if not args.print_urls else None
-            if share:
+            meta = existing_copy(creds, item, args.dest, out) if share else None
+            if meta:
+                remote = meta["path"]
+                result["reused_from"] = remote
+                expected_id = meta["fs_id"]
+                print(f"Reusing {remote}", file=sys.stderr)
+            elif share:
                 entries = transfer(creds, share, [int(item["id"])], args.dest)
                 dest = next((x for x in entries if str(x["from_fs_id"]) == item["id"]), None)
                 if not dest or not dest.get("to"):
@@ -1192,7 +1278,8 @@ def run_batch(args, creds, share, files, directory):
             else:
                 remote = posixpath.join(args.path, item["path"]) if directory else args.path
                 expected_id = item["id"]
-            meta = own_file_metadata(creds, remote)
+            if meta is None:
+                meta = own_file_metadata(creds, remote, after_transfer=bool(share))
             if (expected_id and str(meta["fs_id"]) != str(expected_id)) or int(meta["size"]) != item["size"]:
                 die("File changed since preview. Run --list again.")
             urls = locatedownload(creds, remote)
@@ -1257,7 +1344,7 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
     login = sub.add_parser("login", help="Log in with SMS")
     login.add_argument("--phone", required=True, help="Phone number linked to your Baidu account")
-    login.add_argument("--code", help="SMS verification code")
+    login.add_argument("--code", help="SMS verification code (use - to read from stdin)")
     whoami = sub.add_parser("whoami", help="Check your session")
     get = sub.add_parser("get", help="Preview or download files and folders")
     for parser in (login, whoami, get):
